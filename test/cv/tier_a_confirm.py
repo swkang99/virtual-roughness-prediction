@@ -107,6 +107,46 @@ def texture_abs_err(t):
     return (t.pred - t['gt']).abs()
 
 
+def primary_repeatwise_robustness(cv_runs):
+    """Approach B (strategy doc §18.3) - supplementary robustness check for the primary hypothesis,
+    complementing Approach A (the single grand-averaged-over-all-repeats Wilcoxon computed above, which
+    remains the pre-registered primary result and is never replaced by this).
+
+    Instead of collapsing all R repeats into one point estimate per texture (Approach A), each repeat is
+    treated as its own independent replication of the whole n=8-texture experiment: within a repeat, only
+    that repeat's k fold models are averaged per texture (never across repeats), giving R independent
+    (diff, one-sided p) pairs. These R results are then combined two ways, both of which test consistency
+    across repeats rather than inflating the texture-level n:
+      - sign test: how many of the R repeats favor Ours (two-sided exact binomial, p=0.5 null)
+      - Stouffer's Z: one-sided per-repeat p-values (H1: Ours better) combined via z = sum(Phi^-1(1-p_i)) / sqrt(R)
+
+    Returns None if either PRIMARY_REF or PRIMARY_VS is missing from cv_runs, or a dict with the
+    per-repeat table and the two combined-evidence statistics otherwise."""
+    if PRIMARY_REF not in cv_runs or PRIMARY_VS not in cv_runs:
+        return None
+    ref_P, vs_P = cv_runs[PRIMARY_REF]['P'], cv_runs[PRIMARY_VS]['P']
+    repeats = sorted(set(ref_P.repeat) & set(vs_P.repeat))
+    rows = []
+    for r in repeats:
+        ref_t = ref_P[ref_P.repeat == r].groupby('texture').agg(gt=('gt', 'first'), pred=('pred', 'mean'))
+        vs_t = vs_P[vs_P.repeat == r].groupby('texture').agg(gt=('gt', 'first'), pred=('pred', 'mean'))
+        ref_err = texture_abs_err(ref_t)
+        vs_err = texture_abs_err(vs_t).loc[ref_err.index]
+        d = vs_err - ref_err  # same sign convention as Approach A: positive = baseline worse = ours better
+        p_greater = (stats.wilcoxon(d, alternative='greater').pvalue if np.any(d != 0) else np.nan)
+        rows.append(dict(repeat=r, mean_delta=d.mean(), n_textures_ours_lower=(d > 0).sum(),
+                          p_one_sided_ours_better=p_greater))
+    rep_df = pd.DataFrame(rows)
+    wins = int((rep_df.mean_delta > 0).sum())
+    R = len(rep_df)
+    sign_p = stats.binomtest(wins, R, 0.5, alternative='two-sided').pvalue
+    p_valid = rep_df.p_one_sided_ours_better.replace(0, np.nextafter(0, 1)).dropna()
+    z_i = stats.norm.isf(p_valid.values)
+    stouffer_z = z_i.sum() / np.sqrt(len(z_i)) if len(z_i) else np.nan
+    stouffer_p = stats.norm.sf(stouffer_z) if len(z_i) else np.nan
+    return dict(table=rep_df, wins=wins, R=R, sign_p=sign_p, stouffer_z=stouffer_z, stouffer_p=stouffer_p)
+
+
 def ms(x):
     x = np.asarray(pd.Series(x).dropna(), float)
     return f'{x.mean():.2f} ± {x.std(ddof=1):.2f}' if len(x) > 1 else (f'{x.mean():.2f}' if len(x) else 'nan')
@@ -197,6 +237,29 @@ def main():
     else:
         missing = [m for m in (PRIMARY_REF, PRIMARY_VS) if m not in role1_point]
         md.append(f'[skip] missing from cv_runs: {missing}')
+
+    # ---------------------------------------------------------------- primary hypothesis, supplementary
+    # repeat-wise robustness check (Approach B, strategy doc §18.3) - does NOT replace the Approach A
+    # result above, which remains the pre-registered primary result.
+    md += ['', '## Primary hypothesis - supplementary repeat-wise robustness check (Approach B, §18.3)',
+           '', '(Does not replace the pre-registered Approach A result above; this only checks whether '
+           'the direction of the effect is consistent across the R independent repeats, without '
+           'inflating the n=8 texture-level test.)', '']
+    rb = primary_repeatwise_robustness(cv_runs)
+    if rb is None:
+        md.append(f'[skip] missing from cv_runs: {[m for m in (PRIMARY_REF, PRIMARY_VS) if m not in cv_runs]}')
+    else:
+        md.append(f"{DISPLAY[PRIMARY_REF]} vs {DISPLAY[PRIMARY_VS]}, per repeat (R={rb['R']}): "
+                   f"{rb['wins']}/{rb['R']} repeats favor {DISPLAY[PRIMARY_REF]}.")
+        md.append(f"Sign test (two-sided, exact binomial, p=0.5 null): p = {rb['sign_p']:.5f}")
+        md.append(f"Stouffer's Z (one-sided per-repeat p-values combined, H1: {DISPLAY[PRIMARY_REF]} better): "
+                   f"Z = {rb['stouffer_z']:.3f}, combined p = {rb['stouffer_p']:.6f}")
+        md.append('')
+        md.append('| repeat | mean delta\\|err\\| (baseline-ours) | textures favoring ours (/8) | one-sided p |')
+        md.append('|---|---|---|---|')
+        for _, row in rb['table'].iterrows():
+            md.append(f"| {int(row['repeat'])} | {row['mean_delta']:+.3f} | {int(row['n_textures_ours_lower'])} | "
+                      f"{row['p_one_sided_ours_better']:.4f} |")
 
     # ---------------------------------------------------------------- secondary hypothesis
     md += ['', '## Secondary hypothesis - Friedman omnibus + Nemenyi post-hoc (Demsar 2006)', '']

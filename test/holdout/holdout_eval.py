@@ -34,6 +34,7 @@ from src.data.dataset import NormalizedSubset, dataset_to_numpy
 from src.data.factory import MODEL_DATASET_TYPE
 from src.data.samplers import TextureGroupedBatchSampler
 from src.model.factory import create_model
+from src.model.pretrain_utils import load_pretrained_backbone
 from src.trainer import prepare_batch_by_model, forward_by_model, is_torch_model
 from src.model.feature.feature_extractor import GLCM_SLICE
 from test.cv.cv_experiment import (
@@ -168,6 +169,9 @@ def main():
     ap.add_argument('--data_root', default=None, help='override data_tier_root, e.g. data/trustworthy')
     ap.add_argument('--feature_cache_root', default=None)
     ap.add_argument('--feature_mode', choices=['legacy', 'original'], default=None)
+    ap.add_argument('--pretrained_ckpt', default=None,
+                    help='transformer only (§19.1, whc2027_apt_relabeling_strategy.md): backbone-only checkpoint '
+                         'from test/pretrain/pretrain_dtd.py, see test/cv/cv_experiment.py for the matching flag.')
     ap.add_argument('--print_tag', action='store_true')
     ap.add_argument('--max_patches', type=int, default=None, help='smoke test only')
     ap.add_argument('--verbose', action='store_true')
@@ -177,6 +181,8 @@ def main():
     if (args.agg_alpha > 0 or args.var_beta > 0 or args.rank_gamma > 0) and not args.group_batch:
         raise SystemExit('--agg_alpha/--var_beta/--rank_gamma require --group_batch (see '
                          'test/cv/cv_experiment.py)')
+    if args.pretrained_ckpt and args.model != 'transformer':
+        raise SystemExit('--pretrained_ckpt applies to the transformer only')
 
     conf = yaml.safe_load(open('config.yaml', encoding='utf-8'))
     conf['model'] = args.model
@@ -205,6 +211,8 @@ def main():
                        (f'_rank{args.rank_gamma:g}-{args.rank_margin:g}' if args.rank_gamma else '') +
                        ('_aug' if args.aug else '') +
                        ('_cos' if args.cosine else '') +
+                       ('_dtdinit' if args.pretrained_ckpt else '') +  # §8's lambda-tag-collision bug: any
+                       # flag that changes the actual training run must be part of the tag.
                        (f'_feat{args.feature_mode}' if args.feature_mode not in (None, 'legacy') else '') +
                        f'_lr{args.lambda_ratio:g}')
     if args.print_tag:
@@ -252,6 +260,8 @@ def main():
 
     t0 = time.time()
     model = create_model(conf, input_dim=input_dim, device=device)
+    if args.pretrained_ckpt:                                 # §19.1: DTD-pretrained backbone init
+        load_pretrained_backbone(model, args.pretrained_ckpt, device=device)
     if is_torch_model(model):
         model, hist = train_full(model, ds_tr, args, device, weight_tr=w_tr, train_tex=all_df.texture.values[keep])
         pd.DataFrame(hist).to_csv(out / 'train_history.csv', index=False)

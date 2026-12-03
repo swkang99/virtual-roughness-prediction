@@ -103,6 +103,7 @@ from src.data.dataset import NormalizedSubset, dataset_to_numpy
 from src.data.factory import build_base_dataset, MODEL_DATASET_TYPE
 from src.data.samplers import TextureGroupedBatchSampler
 from src.model.factory import create_model
+from src.model.pretrain_utils import load_pretrained_backbone
 from src.trainer import prepare_batch_by_model, forward_by_model, is_torch_model
 from src.model.feature.feature_extractor import GLCM_SLICE
 
@@ -636,6 +637,12 @@ def main():
                     help='image models: which maps are given (removed maps are replaced by constant maps)')
     ap.add_argument('--no_lsfg', action='store_true',
                     help='transformer ablation: fusion gates frozen at equal weights (1/3 each) instead of learned')
+    ap.add_argument('--pretrained_ckpt', default=None,
+                    help='transformer only (§19.1, whc2027_apt_relabeling_strategy.md): path to a backbone-only '
+                         'checkpoint from test/pretrain/pretrain_dtd.py (NOT the <ckpt>.full.pt classifier '
+                         'checkpoint). Loaded once per fold, right after create_model(), before training - '
+                         'initializes LSFG+local/global transformer+CNN from DTD classification pretraining; '
+                         'the MLP head is always a fresh random init regardless of this flag.')
     ap.add_argument('--print_tag', action='store_true', help='print the run-folder name for these arguments and exit')
     ap.add_argument('--max_patches', type=int, default=None, help='smoke test only')
     ap.add_argument('--max_folds', type=int, default=None, help='smoke test only')
@@ -660,6 +667,8 @@ def main():
         raise SystemExit('--inputs applies to image models (transformer, cnn_1d_simple) only')
     if args.no_lsfg and args.model != 'transformer':
         raise SystemExit('--no_lsfg applies to the transformer only')
+    if args.pretrained_ckpt and args.model != 'transformer':
+        raise SystemExit('--pretrained_ckpt applies to the transformer only')
     args.feature_mode = conf.get('feature_mode', 'original') if is_feature_model else None
     if is_feature_model:
         conf['feature_mode'] = args.feature_mode
@@ -689,6 +698,9 @@ def main():
                        ('_aug' if args.aug else '') +
                        ('_cos' if args.cosine else '') + f'_{args.select}' +
                        (f'_in-{args.inputs}' if args.inputs != 'all' else '') + ('_nolsfg' if args.no_lsfg else '') +
+                       ('_dtdinit' if args.pretrained_ckpt else '') +  # §8's lambda-tag-collision bug taught us:
+                       # any flag that changes the actual training run MUST be part of the tag, never left
+                       # to default identically to a pre-existing run folder name.
                        (f'_feat{args.feature_mode}' if args.feature_mode not in (None, 'legacy') else '') +
                        f'_lr{args.lambda_ratio:g}')
     if args.print_tag:
@@ -771,6 +783,8 @@ def main():
                 with torch.no_grad():
                     model.LSFG.fusion_gates.fill_(1.0)
                 model.LSFG.fusion_gates.requires_grad_(False)
+            if args.pretrained_ckpt:                                 # §19.1: DTD-pretrained backbone init
+                load_pretrained_backbone(model, args.pretrained_ckpt, device=device)
             if is_torch_model(model):
                 model, best_epoch, hist = train_torch(model, ds_tr, ds_va, all_df.texture.values[i_va],
                                                       args, device, y_min, y_max, weight_tr=w_tr,

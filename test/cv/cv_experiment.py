@@ -102,6 +102,7 @@ from src.data.dataframe import build_tier_dataframe, build_tier_a_dataframe
 from src.data.dataset import NormalizedSubset, dataset_to_numpy
 from src.data.factory import build_base_dataset, MODEL_DATASET_TYPE
 from src.data.samplers import TextureGroupedBatchSampler
+from src.data.vlm_conditioning import load_vlm_embedding_cache, VLMConditionWrapper
 from src.model.factory import create_model
 from src.model.pretrain_utils import load_pretrained_backbone
 from src.trainer import prepare_batch_by_model, forward_by_model, is_torch_model
@@ -517,9 +518,13 @@ def train_torch(model, train_ds, val_ds, val_tex, args, device, y_min, y_max, we
             *core, w, tex = batch
             inputs, y = prepare_batch_by_model(core, model, device)
             w = w.to(device)
-            # image augmentation only for image inputs (B,C,H,W); feature-vector models are left untouched
-            if args.aug and isinstance(inputs, tuple) and len(inputs) == 3 and inputs[0].dim() == 4:
-                inputs = dihedral_aug(*inputs)
+            # image augmentation only for image inputs (B,C,H,W); feature-vector models are left untouched.
+            # len(inputs) may be 4 instead of 3 when VLM conditioning is on (texture, height, normal,
+            # vlm_embedding) - the 4th element is a per-texture vector, not an image, so it is left out of
+            # dihedral_aug() and reattached unchanged afterwards.
+            if args.aug and isinstance(inputs, tuple) and len(inputs) in (3, 4) and inputs[0].dim() == 4:
+                t, h, n = dihedral_aug(*inputs[:3])
+                inputs = (t, h, n, *inputs[3:])
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, enabled=args.amp and device.type == 'cuda'):
                 pred = forward_by_model(model, inputs)
@@ -643,6 +648,17 @@ def main():
                          'checkpoint). Loaded once per fold, right after create_model(), before training - '
                          'initializes LSFG+local/global transformer+CNN from DTD classification pretraining; '
                          'the MLP head is always a fresh random init regardless of this flag.')
+    ap.add_argument('--vlm_embeddings', default=None,
+                    help="transformer only (§22/§23, whc2027_apt_relabeling_strategy.md): path to the "
+                         "texture_id -> 512-dim CLIP-text-embedding cache built by "
+                         "src/data/build_vlm_embeddings.py. When given, the model is constructed with "
+                         "use_vlm_condition=True (adds the Linear(512,32)+Linear(96,64) VLM-injection "
+                         "layers right after LSFG - see transformer_model_H.py) and every split "
+                         "(train/val/test, plus Tier A when --eval_tier_a is also on) is wrapped with "
+                         "VLMConditionWrapper so each sample carries its texture's cached embedding. "
+                         "Combine with --pretrained_ckpt for the final §23.3 recipe (DTD-pretrained "
+                         "backbone init + VLM conditioning + C0 fine-tuning recipe); the two are "
+                         "independent and either can be used without the other.")
     ap.add_argument('--print_tag', action='store_true', help='print the run-folder name for these arguments and exit')
     ap.add_argument('--max_patches', type=int, default=None, help='smoke test only')
     ap.add_argument('--max_folds', type=int, default=None, help='smoke test only')
@@ -669,6 +685,10 @@ def main():
         raise SystemExit('--no_lsfg applies to the transformer only')
     if args.pretrained_ckpt and args.model != 'transformer':
         raise SystemExit('--pretrained_ckpt applies to the transformer only')
+    if args.vlm_embeddings and args.model != 'transformer':
+        raise SystemExit('--vlm_embeddings applies to the transformer only (§23.6: baselines other than '
+                         'Simple 1D-CNN never get VLM conditioning; Simple 1D-CNN support is separate, '
+                         'not-yet-implemented future work - see the strategy doc §23.6/§23.7)')
     args.feature_mode = conf.get('feature_mode', 'original') if is_feature_model else None
     if is_feature_model:
         conf['feature_mode'] = args.feature_mode
@@ -701,6 +721,9 @@ def main():
                        ('_dtdinit' if args.pretrained_ckpt else '') +  # §8's lambda-tag-collision bug taught us:
                        # any flag that changes the actual training run MUST be part of the tag, never left
                        # to default identically to a pre-existing run folder name.
+                       ('_vlm' if args.vlm_embeddings else '') +       # §23: same reasoning - VLM
+                       # conditioning changes both the model (new layers) and the data (extra input), so
+                       # it must never alias with a non-VLM run of otherwise-identical flags.
                        (f'_feat{args.feature_mode}' if args.feature_mode not in (None, 'legacy') else '') +
                        f'_lr{args.lambda_ratio:g}')
     if args.print_tag:
@@ -716,6 +739,12 @@ def main():
     print(f'[data] {all_df.texture.nunique()} textures, {len(keep)} patches used | device={device} | tag={tag} | '
           f'lambda_ratio={args.lambda_ratio:g}')
     feats = base_features(base) if args.feature_mode == 'original' else None
+
+    vlm_cache = None
+    if args.vlm_embeddings:
+        vlm_cache = load_vlm_embedding_cache(args.vlm_embeddings)
+        print(f'[VLM conditioning] loaded {len(vlm_cache)} cached texture embeddings from '
+              f'{args.vlm_embeddings}', flush=True)
 
     if args.eval_tier_a:
         # Tier A loaded ONCE, outside the fold loop (it is the same 8 textures for every fold/repeat) -
@@ -764,6 +793,11 @@ def main():
                 kh, kn = INPUT_VARIANTS[args.inputs]
                 ds_tr, ds_va, ds_te = (InputAblation(d, kh, kn) for d in (ds_tr, ds_va, ds_te))
                 ds_tr._y = (y_tr - y_min) / (y_max - y_min + 1e-8)
+            if vlm_cache is not None:                                # §22/§23 VLM conditioning (transformer only)
+                ds_tr = VLMConditionWrapper(ds_tr, all_df.texture.values[i_tr], vlm_cache)
+                ds_tr._y = (y_tr - y_min) / (y_max - y_min + 1e-8)
+                ds_va = VLMConditionWrapper(ds_va, all_df.texture.values[i_va], vlm_cache)
+                ds_te = VLMConditionWrapper(ds_te, all_df.texture.values[i_te], vlm_cache)
 
             ds_a = None
             if args.eval_tier_a:
@@ -776,9 +810,12 @@ def main():
                     ds_a = ColumnMinMax(ds_a, cols, lo, hi)
                 if args.inputs != 'all':
                     ds_a = InputAblation(ds_a, kh, kn)
+                if vlm_cache is not None:                            # same cache, looked up by Tier A's own texture ids
+                    ds_a = VLMConditionWrapper(ds_a, all_df_a.texture.values[keep_a], vlm_cache)
 
             t0 = time.time()
-            model = create_model(conf, input_dim=input_dim, device=device)
+            model_kwargs = {'use_vlm_condition': True} if vlm_cache is not None else {}
+            model = create_model(conf, input_dim=input_dim, device=device, **model_kwargs)
             if args.no_lsfg:                                         # equal, fixed fusion weights
                 with torch.no_grad():
                     model.LSFG.fusion_gates.fill_(1.0)

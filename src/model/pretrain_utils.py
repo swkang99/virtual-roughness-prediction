@@ -5,10 +5,24 @@ used by both test/cv/cv_experiment.py (--pretrained_ckpt, one load per CV fold) 
 test/holdout/holdout_eval.py (--pretrained_ckpt, one load for the full-pool model).
 
 Kept as a single shared function (rather than duplicating the load call in both scripts)
-so the "only MLP.* may be missing, nothing may be unexpected" safety check is enforced
-identically everywhere a pretrained checkpoint is used.
+so the "only MLP.* (and, since §23, the VLM-condition layers) may be missing, nothing may
+be unexpected" safety check is enforced identically everywhere a pretrained checkpoint is used.
 """
 import torch
+
+# Key prefixes that are ALLOWED to be missing from a DTD backbone checkpoint, because they name a
+# layer that did not exist when the checkpoint was produced:
+#   - "MLP."         : the original regression/classification head (§19.1) - always a fresh init.
+#   - "vlm_proj."     : §23's VLM-condition Linear(512->32), only present when the model being loaded
+#   - "vlm_reproj."   : INTO was constructed with use_vlm_condition=True. A DTD backbone checkpoint
+#                       (pretrained before §22/§23 existed) never has these keys, so when VLM
+#                       conditioning is combined with a DTD-pretrained init (§23.3's final recipe),
+#                       these two layers are expected to be missing and should be left at their fresh
+#                       random init, exactly like MLP.
+# This list is intentionally narrow and spelled out by exact prefix - widening it to "any missing key"
+# would defeat the whole point of this safety check (silently accepting a genuine hyperparameter
+# mismatch, e.g. a different embed_dim, as if it were an expected new layer).
+ALLOWED_MISSING_PREFIXES = ("MLP.", "vlm_proj.", "vlm_reproj.")
 
 
 def load_pretrained_backbone(model, ckpt_path, device=None):
@@ -33,17 +47,17 @@ def load_pretrained_backbone(model, ckpt_path, device=None):
         )
 
     missing, unexpected = model.load_state_dict(state, strict=False)
-    bad_missing = [k for k in missing if not k.startswith("MLP.")]
+    bad_missing = [k for k in missing if not k.startswith(ALLOWED_MISSING_PREFIXES)]
     if bad_missing or unexpected:
         raise RuntimeError(
             f"--pretrained_ckpt {ckpt_path} does not match this model's backbone.\n"
             f"  unexpected keys (in checkpoint, not in model): {unexpected}\n"
-            f"  missing non-MLP keys (in model, not in checkpoint): {bad_missing}\n"
+            f"  missing keys outside {ALLOWED_MISSING_PREFIXES} (in model, not in checkpoint): {bad_missing}\n"
             f"This usually means the checkpoint was trained with different model hyperparameters "
             f"(image_size/embed_dim/depth/window_size) than the ones being used now."
         )
 
     n_loaded = len(state)
     print(f"[pretrained backbone] loaded {n_loaded} tensors from {ckpt_path} "
-          f"(MLP head left at its fresh random init: {[k for k in missing]})")
+          f"(left at fresh random init: {[k for k in missing]})")
     return model

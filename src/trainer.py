@@ -59,12 +59,16 @@ def prepare_batch_by_model(batch, model, device):
         raise ValueError(f"Unsupported batch format for gated_mlp with length {len(batch)}")
 
     if is_end_to_end(model):
-        texture, height, normal, y = batch
-        texture = texture.to(device).float()
-        height = height.to(device).float()
-        normal = normal.to(device).float()
+        # Normally (texture, height, normal, y). Since §23 (VLM conditioning), a VLM-conditioned
+        # transformer's batch may instead be (texture, height, normal, vlm_embedding, y) - see
+        # src/data/vlm_conditioning.py's VLMConditionWrapper. Handled generically here (rather than a
+        # fixed 4-tuple unpack) so this function does not need to know which case it is in; the extra
+        # vlm_embedding tensor is just carried through like texture/height/normal and converted the
+        # same way (to(device).float()).
+        *inputs, y = batch
+        inputs = tuple(x.to(device).float() for x in inputs)
         y = y.to(device).float()
-        return (texture, height, normal), y
+        return inputs, y
 
     if len(batch) == 4:
         texture, height, normal, y = batch
@@ -82,7 +86,18 @@ def prepare_batch_by_model(batch, model, device):
 
 
 def forward_by_model(model, inputs):
-    if is_gated_mlp(model) or is_end_to_end(model):
+    if is_gated_mlp(model):
+        texture, height, normal = inputs
+        return model(texture, height, normal)
+    if is_end_to_end(model):
+        if len(inputs) == 4:
+            # §23 VLM conditioning: the 4th input is the per-sample VLM/CLIP material embedding
+            # (looked up by texture id outside the model - see src/data/vlm_conditioning.py). Only
+            # TransformerRegressor's forward() accepts this kwarg; it is simply unused (never injected)
+            # for any model constructed with use_vlm_condition=False (the default for every call site
+            # that doesn't pass --vlm_embeddings).
+            texture, height, normal, vlm_embedding = inputs
+            return model(texture, height, normal, vlm_embedding=vlm_embedding)
         texture, height, normal = inputs
         return model(texture, height, normal)
     return model(inputs)

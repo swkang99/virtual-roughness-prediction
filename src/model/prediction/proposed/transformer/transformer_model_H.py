@@ -156,6 +156,9 @@ class TransformerRegressor(nn.Module):
         global_depth=1,
         global_mlp_ratio=2.0,
         init_gates=(1.0, 1.0, 1.0),
+        use_vlm_condition=False,
+        vlm_embed_dim=512,
+        vlm_proj_dim=32,
     ):
         super().__init__()
 
@@ -164,6 +167,23 @@ class TransformerRegressor(nn.Module):
         self.bounded_output = bounded_output
         self.output_scale = output_scale
         self.window_size = window_size
+
+        # VLM-conditioning (§22/§23, whc2027_apt_relabeling_strategy.md): optional per-texture material
+        # embedding from a frozen VLM-classification + CLIP-text pipeline (computed and cached entirely
+        # outside this model - see src/data/vlm_conditioning.py / src/data/build_vlm_embeddings.py), injected
+        # right after LSFG so the rest of the backbone (local/global transformer, CNN, MLP) is UNCHANGED.
+        # Off by default so every existing checkpoint / call site (DTD pretraining's TransformerClassifier
+        # included) keeps working without passing anything new.
+        self.use_vlm_condition = use_vlm_condition
+        self.vlm_embed_dim = vlm_embed_dim
+        self.vlm_proj_dim = vlm_proj_dim
+        if use_vlm_condition:
+            # Linear(512 -> 32): the only new trainable parameters touching the raw VLM/CLIP embedding.
+            self.vlm_proj = nn.Linear(vlm_embed_dim, vlm_proj_dim)
+            # Linear(64 + 32 -> 64): reprojects the concatenated [LSFG output || VLM projection] back down
+            # to embed_dim, so everything downstream (pixel_level_pos_embed, local transformer, ...) sees
+            # the exact same shape it always has - no other change to the pipeline.
+            self.vlm_reproj = nn.Linear(embed_dim + vlm_proj_dim, embed_dim)
 
         # texture_gray, height_gray, normal_xyz
         # 1 + 1 + 3 = 5 channels
@@ -507,6 +527,52 @@ class TransformerRegressor(nn.Module):
 
         return fused_pixel_tokens
 
+    def inject_vlm_condition(self, fused_pixel_tokens, vlm_embedding, batch_size, num_windows):
+        """
+        Inject a per-texture VLM material-embedding vector into the LSFG output (§23.2,
+        whc2027_apt_relabeling_strategy.md).
+
+        Input:
+            fused_pixel_tokens: [B * num_windows, tokens_per_window, D]  (LSFG output, D=embed_dim)
+            vlm_embedding: [B, vlm_embed_dim]  (one frozen CLIP-text embedding per sample/texture -
+                looked up by texture id outside this model; see src/data/vlm_conditioning.py)
+
+        Output:
+            [B * num_windows, tokens_per_window, D]  (same shape as the input - everything downstream
+            of LSFG, starting with local_transformer(), is unchanged)
+
+        The same [B, vlm_embed_dim] vector is broadcast across every window and every pixel token of
+        its sample (the VLM condition is a per-texture, not per-pixel, signal), projected down to
+        vlm_proj_dim, concatenated onto the D-dim LSFG output (-> D + vlm_proj_dim), then reprojected
+        back to D.
+        """
+        if vlm_embedding.dim() != 2 or vlm_embedding.size(0) != batch_size:
+            raise ValueError(
+                f"Expected vlm_embedding shape [B={batch_size}, vlm_embed_dim], "
+                f"but got {tuple(vlm_embedding.shape)}"
+            )
+
+        # [B, vlm_embed_dim] -> [B, vlm_proj_dim]
+        vlm_proj = self.vlm_proj(vlm_embedding.float())
+
+        # Broadcast to every window / pixel token of its own sample:
+        # [B, vlm_proj_dim] -> [B, 1, 1, vlm_proj_dim] -> [B, num_windows, tokens_per_window, vlm_proj_dim]
+        vlm_proj = vlm_proj.view(batch_size, 1, 1, self.vlm_proj_dim).expand(
+            batch_size, num_windows, self.tokens_per_window, self.vlm_proj_dim
+        )
+        # -> [B * num_windows, tokens_per_window, vlm_proj_dim]
+        vlm_proj = vlm_proj.reshape(
+            batch_size * num_windows, self.tokens_per_window, self.vlm_proj_dim
+        )
+
+        # Concat on the feature dim: [B * num_windows, tokens_per_window, D + vlm_proj_dim]
+        fused_with_vlm = torch.cat([fused_pixel_tokens, vlm_proj], dim=-1)
+
+        # Reproject back down to D: [B * num_windows, tokens_per_window, D]
+        fused_pixel_tokens = self.vlm_reproj(fused_with_vlm)
+
+        return fused_pixel_tokens
+
     def local_transformer(self, fused_pixel_tokens):
         """
         Apply the local transformer to pixel tokens within each local window.
@@ -628,7 +694,7 @@ class TransformerRegressor(nn.Module):
 
         return global_feature
 
-    def forward(self, texture_image, height_map, normal_map):
+    def forward(self, texture_image, height_map, normal_map, vlm_embedding=None):
         input_maps = self.build_input_maps(texture_image, height_map, normal_map)
         batch_size = input_maps.size(0)
 
@@ -639,6 +705,13 @@ class TransformerRegressor(nn.Module):
         # Learnable Softmax Fusion Gates:
         # [B, 256, 256, 5] -> fused pixel tokens [B * 256, 256, D]
         fused_pixel_tokens = self.learnable_softmax_fusion_gates(pixel_tokens)
+
+        # VLM conditioning (§22/§23): inject the per-texture VLM/CLIP material embedding right after
+        # LSFG, before the local transformer - everything below this is unchanged either way.
+        if self.use_vlm_condition and vlm_embedding is not None:
+            fused_pixel_tokens = self.inject_vlm_condition(
+                fused_pixel_tokens, vlm_embedding, batch_size, grid_h * grid_w,
+            )
 
         # Local transformer:
         # [B * 256, 256, D] -> local token features [B * 256, 256, D]

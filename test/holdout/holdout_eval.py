@@ -33,6 +33,7 @@ from src.data.dataframe import build_tier_a_dataframe
 from src.data.dataset import NormalizedSubset, dataset_to_numpy
 from src.data.factory import MODEL_DATASET_TYPE
 from src.data.samplers import TextureGroupedBatchSampler
+from src.data.vlm_conditioning import load_vlm_embedding_cache, VLMConditionWrapper
 from src.model.factory import create_model
 from src.model.pretrain_utils import load_pretrained_backbone
 from src.trainer import prepare_batch_by_model, forward_by_model, is_torch_model
@@ -89,8 +90,11 @@ def train_full(model, train_ds, args, device, weight_tr=None, train_tex=None):
             *core, w, tex = batch
             inputs, y = prepare_batch_by_model(core, model, device)
             w = w.to(device)
-            if args.aug and isinstance(inputs, tuple) and len(inputs) == 3 and inputs[0].dim() == 4:
-                inputs = dihedral_aug(*inputs)
+            # See test/cv/cv_experiment.py's train_torch() for why len(inputs) may be 4 (VLM conditioning,
+            # §22/§23): the 4th element is a per-texture vector, not an image, so it bypasses dihedral_aug().
+            if args.aug and isinstance(inputs, tuple) and len(inputs) in (3, 4) and inputs[0].dim() == 4:
+                t, h, n = dihedral_aug(*inputs[:3])
+                inputs = (t, h, n, *inputs[3:])
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, enabled=args.amp and device.type == 'cuda'):
                 pred = forward_by_model(model, inputs)
@@ -172,6 +176,12 @@ def main():
     ap.add_argument('--pretrained_ckpt', default=None,
                     help='transformer only (§19.1, whc2027_apt_relabeling_strategy.md): backbone-only checkpoint '
                          'from test/pretrain/pretrain_dtd.py, see test/cv/cv_experiment.py for the matching flag.')
+    ap.add_argument('--vlm_embeddings', default=None,
+                    help='transformer only (§22/§23): path to the texture_id -> 512-dim CLIP-text-embedding '
+                         'cache from src/data/build_vlm_embeddings.py - see test/cv/cv_experiment.py for the '
+                         'matching flag. This is the "role 2" full-pool deployment model (§18.1), so when the '
+                         'final recipe (§23.3) includes VLM conditioning, it must be passed here too, not only '
+                         'in the CV confirmatory run.')
     ap.add_argument('--print_tag', action='store_true')
     ap.add_argument('--max_patches', type=int, default=None, help='smoke test only')
     ap.add_argument('--verbose', action='store_true')
@@ -183,6 +193,8 @@ def main():
                          'test/cv/cv_experiment.py)')
     if args.pretrained_ckpt and args.model != 'transformer':
         raise SystemExit('--pretrained_ckpt applies to the transformer only')
+    if args.vlm_embeddings and args.model != 'transformer':
+        raise SystemExit('--vlm_embeddings applies to the transformer only (see test/cv/cv_experiment.py)')
 
     conf = yaml.safe_load(open('config.yaml', encoding='utf-8'))
     conf['model'] = args.model
@@ -213,6 +225,7 @@ def main():
                        ('_cos' if args.cosine else '') +
                        ('_dtdinit' if args.pretrained_ckpt else '') +  # §8's lambda-tag-collision bug: any
                        # flag that changes the actual training run must be part of the tag.
+                       ('_vlm' if args.vlm_embeddings else '') +       # §23: ditto for VLM conditioning.
                        (f'_feat{args.feature_mode}' if args.feature_mode not in (None, 'legacy') else '') +
                        f'_lr{args.lambda_ratio:g}')
     if args.print_tag:
@@ -258,8 +271,18 @@ def main():
         ds_tr._y = (y_tr - y_min) / (y_max - y_min + 1e-8)
         glcm_cols, glcm_lo, glcm_hi = cols, lo, hi        # persisted below for deployment (role 2 checkpoint)
 
+    vlm_cache = None
+    if args.vlm_embeddings:                               # §22/§23 VLM conditioning (transformer only)
+        vlm_cache = load_vlm_embedding_cache(args.vlm_embeddings)
+        print(f'[VLM conditioning] loaded {len(vlm_cache)} cached texture embeddings from '
+              f'{args.vlm_embeddings}', flush=True)
+        ds_tr = VLMConditionWrapper(ds_tr, all_df.texture.values[keep], vlm_cache)
+        ds_tr._y = (y_tr - y_min) / (y_max - y_min + 1e-8)
+        ds_te = VLMConditionWrapper(ds_te, all_df_a.texture.values[keep_a], vlm_cache)
+
     t0 = time.time()
-    model = create_model(conf, input_dim=input_dim, device=device)
+    model_kwargs = {'use_vlm_condition': True} if vlm_cache is not None else {}
+    model = create_model(conf, input_dim=input_dim, device=device, **model_kwargs)
     if args.pretrained_ckpt:                                 # §19.1: DTD-pretrained backbone init
         load_pretrained_backbone(model, args.pretrained_ckpt, device=device)
     if is_torch_model(model):
@@ -311,7 +334,9 @@ def main():
                        y_min=y_min, y_max=y_max,
                        glcm_cols=(list(map(int, glcm_cols)) if glcm_cols is not None else None),
                        glcm_lo=(glcm_lo.tolist() if glcm_lo is not None else None),
-                       glcm_hi=(glcm_hi.tolist() if glcm_hi is not None else None))
+                       glcm_hi=(glcm_hi.tolist() if glcm_hi is not None else None),
+                       vlm_embeddings=args.vlm_embeddings)  # None, or the cache path used (§22/§23) -
+                       # needed to know, at inference time, whether this checkpoint expects a vlm_embedding.
     if is_torch_model(model):
         torch.save(dict(model_state_dict=model.state_dict(), **deploy_meta), out / 'model.pt')
     else:                                                  # sklearn models (lr, svr) - no state_dict

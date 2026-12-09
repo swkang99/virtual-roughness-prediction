@@ -66,6 +66,50 @@ VLM_PROMPT = (
 TIER_DIRS = {"B": "Tier B", "A'": "Tier A'", "A": "Tier A"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 
+# Tier B's "Texture Image/<id>_<name>.<ext>" files were captured in the same round, with the same ids,
+# as its Patches/ folder (verified: "1_Lined Wood1.jpg" <-> "1_Lined Wood1_patch_0000.png" - the prefix
+# IS the official texture id used everywhere else in this project), so Tier B is parsed generically
+# below (split on the first "_"). Tier A' and Tier A were photographed in LATER, separate rounds that
+# used their own ad-hoc naming scheme for this one folder, which does NOT match the official id used by
+# their own Patches/ folders or Tier *.csv - discovered 2026-12-09 when the generic parser below raised
+# a false "duplicate id" error:
+#   - Tier A' uses "Q<session>_<material>.<ext>", where "Q<n>" is NOT unique per texture - e.g.
+#     "Q2_Hardboard.jpg" and "Q2_Sponge.jpg" are two different textures (official ids 10 and 71) that
+#     happen to share the session code "Q2".
+#   - Tier A uses "r<roughness>_<material>.<ext>", where "<roughness>" is a GT label value, not an id,
+#     and one file's material token even differs in wording from its own Patches/ folder name (official
+#     id "A5" / Patches name "Bath Towel", photo file "r40_bath(cotton)_towel.jpg").
+# A naive id-from-filename-prefix parser (as used for Tier B) therefore either collides (Tier A') or
+# would silently mislabel (Tier A) - so these two Tiers are mapped EXPLICITLY here, verified by hand
+# against the actual files in data/trustworthy/{"Tier A'","Tier A"}/Texture Image/ on 2026-12-09. If a
+# Tier is ever re-photographed or its files renamed, this map must be checked/updated by hand - do NOT
+# "fix" a future mismatch by reintroducing automatic prefix/fuzzy parsing for these two Tiers.
+TIER_A_PRIME_IMAGE_FILENAMES = {
+    "10": "Q2_Hardboard.jpg",
+    "24": "Q4_GlitterPaper.jpg",
+    "26": "Q5_AluminumFoil.jpg",
+    "28": "Q4_CottonFabric.jpg",
+    "50": "Q3_Tissue.jpg",
+    "56": "Q5_SmoothFabric.jpg",
+    "71": "Q2_Sponge.jpg",
+    "81": "Q1_Sandpaper (150).jpg",
+    "101": "Q5_Leather.jpg",
+    "102": "Q5_PolyesterSatin.jpg",
+    "103": "Q5_Rubber.jpg",
+    "104": "Q5_SiliconSkin.jpg",
+}
+TIER_A_IMAGE_FILENAMES = {
+    "A1": "r3_silk.jpg",
+    "A2": "r5_leather.jpg",
+    "A3": "r20_felt.jpg",
+    "A4": "r40_hemp.jpg",
+    "A5": "r40_bath(cotton)_towel.jpg",
+    "A6": "r75_sand_paper_#120.jpg",
+    "A7": "r80_scrubber.jpg",
+    "A8": "r87_exfoliating_towel.jpg",
+}
+TIER_IMAGE_OVERRIDES = {"A'": TIER_A_PRIME_IMAGE_FILENAMES, "A": TIER_A_IMAGE_FILENAMES}
+
 
 def deterministic_seed(texture_id):
     """§23.1 item 2: a reproducible, texture_id-derived seed. Python's built-in hash() is salted per
@@ -77,10 +121,15 @@ def deterministic_seed(texture_id):
 
 
 def find_representative_images(tier_root):
-    """For every Tier (B, A', A), list `<tier_dir>/Texture Image/<id>_<name>.<ext>` (the whole,
-    un-patched texture photo - distinct from Patches/Texture/<...>_patch_XXXX.png) and return
-    {texture_id (str): image_path (str)}, merged across the three Tiers (ids never collide across
-    Tiers in this project's own numbering)."""
+    """For every Tier (B, A', A), resolve `<tier_dir>/Texture Image/<...>.<ext>` (the whole, un-patched
+    texture photo - distinct from Patches/Texture/<...>_patch_XXXX.png) to its official texture id, and
+    return {texture_id (str): image_path (str)}, merged across the three Tiers (ids never collide
+    across Tiers in this project's own numbering).
+
+    Tier B is parsed generically (id = filename prefix up to the first "_"). Tier A' and Tier A use an
+    explicit, hand-verified id->filename override (see TIER_IMAGE_OVERRIDES above) because their
+    "Texture Image" filenames do NOT encode the official texture id - see the comment above
+    TIER_A_PRIME_IMAGE_FILENAMES for why."""
     tier_root = Path(tier_root)
     out = {}
     for tier, dirname in TIER_DIRS.items():
@@ -90,6 +139,24 @@ def find_representative_images(tier_root):
                 f"{img_dir} missing - expected the project's standard Tier layout "
                 f"(<data_root>/'{dirname}'/'Texture Image'/<id>_<name>.<ext>)"
             )
+        override = TIER_IMAGE_OVERRIDES.get(tier)
+        if override is not None:
+            for texture_id, fname in override.items():
+                p = img_dir / fname
+                if not p.is_file():
+                    raise FileNotFoundError(
+                        f"{p} missing - the hardcoded Tier {tier!r} id->filename map in "
+                        f"build_vlm_embeddings.py (TIER_IMAGE_OVERRIDES) no longer matches the files "
+                        f"on disk (renamed/moved/re-photographed?). Check the actual files under "
+                        f"{img_dir} and update the map by hand."
+                    )
+                if texture_id in out:
+                    raise ValueError(
+                        f"texture id {texture_id!r} appears more than once (internal "
+                        f"TIER_IMAGE_OVERRIDES bug - duplicate key across Tiers)"
+                    )
+                out[texture_id] = str(p)
+            continue
         for p in sorted(img_dir.iterdir()):
             if p.suffix.lower() not in IMAGE_EXTS:
                 continue

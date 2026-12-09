@@ -224,10 +224,23 @@ def query_qwen2_vl(model, processor, image_path, device, n_queries, temperature,
 def encode_clip_texts(clip_model, clip_tokenizer, texts, device):
     """Frozen CLIP text encoder (§22.1/§23.1 item 3): one 512-dim embedding per input string. Raw
     get_text_features() projection output (not L2-normalised) - consistent with what the model's
-    §23.2 vlm_proj = Linear(512, 32) layer is defined to consume."""
+    §23.2 vlm_proj = Linear(512, 32) layer is defined to consume.
+
+    Some transformers versions have get_text_features() return the raw text-encoder ModelOutput
+    (BaseModelOutputWithPooling: last_hidden_state/pooler_output, NOT yet projected to the 512-dim CLIP
+    joint space) instead of the already-projected tensor that older/the "normal" API returns - observed
+    2026-12-10 on transformers 4.57.6. Detect that case and apply the model's own text_projection head
+    to pooler_output, so the result is always the real, projected CLIP text embedding either way (never
+    silently falls back to the un-projected text-transformer output, which lives in a different space
+    than what §23.2's vlm_proj = Linear(512, 32) layer was designed against)."""
     tok = clip_tokenizer(texts, padding=True, truncation=True, return_tensors="pt").to(device)
     with torch.no_grad():
         feats = clip_model.get_text_features(**tok)
+        if not torch.is_tensor(feats):
+            pooled = getattr(feats, "pooler_output", None)
+            if pooled is None:
+                pooled = feats.last_hidden_state[:, 0, :]
+            feats = clip_model.text_projection(pooled)
     return feats.float().cpu()
 
 

@@ -48,16 +48,26 @@ from pathlib import Path
 
 import torch
 
-# §22.1 confirmed prompt, used verbatim. Few-shot examples deliberately mix existing Hassan-range
-# categories with a Tier A' category (silk) so the open-vocabulary intent ("don't just pick from a
-# closed list") is implicitly conveyed to the VLM (§22.1: "기존 Hassan 범주와 Tier A' 범주(예: silk)를
-# 섞어 제시함으로써 '개방 어휘'라는 의도를 VLM에 암묵적으로 전달"). English, to match the CLIP text
-# encoder's primarily-English contrastive-training corpus (§22.1).
+# §22.1 original prompt (kept here for the record) used "cotton fabric" as one of its six few-shot
+# example words. Revised 2026-12-12 after inspecting data/trustworthy/texture_vlm_embeddings.pt
+# .responses.json: 23/110 textures (21%) - including A1 Silk, Q5_PolyesterSatin, Q3_Tissue,
+# Q5_SmoothFabric, A4 Hemp, A5 Bath towel, A8 Exfoliating towel, none of which are cotton - were
+# labelled "cotton fabric" verbatim, suggesting the model anchors on that literal example word when
+# the close-up photo is ambiguous (macro shots lose the global sheen/drape/weave-scale cues that
+# normally disambiguate fabric types, so "ambiguous" is common here). Fix: (1) drop "cotton fabric"
+# from the few-shot list (replaced with "wool", a less likely default-of-last-resort) so the model
+# has no single catch-all word to anchor on; (2) add one sentence telling the model these are extreme
+# macro close-ups and to attend to fine cues (sheen, weave fineness, fiber type) rather than defaulting
+# to the most generic-looking fabric category. Still mixes Hassan-range categories with a Tier A'
+# category (silk) for the same open-vocabulary intent as before (§22.1). English, to match the CLIP
+# text encoder's primarily-English contrastive-training corpus (§22.1).
 VLM_PROMPT = (
     "You are a materials recognition assistant. Look at this close-up texture image and identify the "
-    "material shown. Respond with ONLY a short material name, 1 to 3 common English words (e.g., silk, "
-    "leather, sandpaper, rubber, cotton fabric, aluminum foil). Do not write a sentence, explanation, or "
-    "punctuation - output exactly one material name and nothing else."
+    "material shown. These are extreme macro close-ups, so attend to fine cues - sheen, weave "
+    "fineness, fiber type - rather than defaulting to the most generic-looking fabric category. "
+    "Respond with ONLY a short material name, 1 to 3 common English words (e.g., silk, leather, "
+    "sandpaper, rubber, wool, aluminum foil). Do not write a sentence, explanation, or punctuation - "
+    "output exactly one material name and nothing else."
 )
 
 # Tier dirs this project uses (see claude/whc2027_apt_relabeling_strategy.md §4/§11): Tier A ids are

@@ -1,5 +1,17 @@
 """
-Build the per-texture VLM material-embedding cache (§22/§23, claude/whc2027_apt_relabeling_strategy.md).
+Build the per-texture VLM embedding cache (§22/§23, claude/whc2027_apt_relabeling_strategy.md).
+
+NOTE (2026-12-12, v3): §22's original narrative described this as a "material-category classifier"
+(Qwen2-VL names the material, CLIP encodes the name). v1/v2 showed that framing doesn't survive
+contact with the data - these are extreme macro close-ups with no global disambiguating cues, so a
+forced single-word material name collapses into a few generic buckets no matter how the prompt's
+wording is tuned (see the long comment above VLM_PROMPT for the v1->v2->v3 diagnosis). v3 reframes the
+task: Qwen2-VL now describes continuous surface ATTRIBUTES (gloss / fiber-vs-solid-vs-granular /
+regularity / apparent compliance) via a short observe-then-describe (CoT) prompt, and CLIP encodes
+that attribute sentence instead of a material name. §22's text should be updated to match once this
+is confirmed working - the validated embedding is what defines the narrative now, not the reverse.
+This does not affect §19's real-time budget either way: VLM inference still happens only once per
+texture, offline, during data prep - never inside the per-patch forward pass.
 
 Offline, run-once (per Tier/texture-set change) data-prep pipeline (§23.1):
   1. For every texture in the training pool + evaluation set (Tier B 90 + Tier A' 12 + Tier A 8 = 110
@@ -7,12 +19,14 @@ Offline, run-once (per Tier/texture-set change) data-prep pipeline (§23.1):
      `<tier_dir>/Texture Image/<id>_<name>.<ext>` (the same folder src/data/dataframe.py's
      build_tier_dataframe() ignores in favour of Patches/ - this script is the one consumer that wants
      the whole, un-patched image).
-  2. Query Qwen2-VL --n_queries (default 3) times per texture with the confirmed material-naming
-     prompt (§22.1, VLM_PROMPT below), using mild sampling (temperature ~0.2-0.3, §22.1 item 1) with a
-     texture_id-derived deterministic seed (one sub-seed per query, so results are reproducible across
-     runs/machines yet the --n_queries responses are not forced byte-identical).
-  3. Encode each response with a FROZEN CLIP text encoder (512-dim projection, §22.1 item 3) and
-     average the --n_queries embeddings into one per-texture vector (§23.1 item 3).
+  2. Query Qwen2-VL --n_queries (default 3) times per texture with the current prompt (VLM_PROMPT
+     below - v3: a two-line "Observation: .../Description: ..." attribute-description prompt, see its
+     comment for the v1/v2/v3 history), using mild sampling (temperature ~0.2-0.3, §22.1 item 1) with
+     a texture_id-derived deterministic seed (one sub-seed per query, so results are reproducible
+     across runs/machines yet the --n_queries responses are not forced byte-identical). Each raw
+     response is parsed (parse_structured_response) into its Observation/Description parts.
+  3. Encode each response's Description text with a FROZEN CLIP text encoder (512-dim projection,
+     §22.1 item 3) and average the --n_queries embeddings into one per-texture vector (§23.1 item 3).
   4. Stability check (§22.1 "안정성 안전장치" / §23.1 item 4 / §23.5): mean pairwise cosine similarity
      among the raw per-response embeddings; texture ids below --stability_threshold (default 0.6) are
      flagged and logged, in the same console-line spirit as test/cv/cv_experiment.py's
@@ -48,26 +62,59 @@ from pathlib import Path
 
 import torch
 
-# §22.1 original prompt (kept here for the record) used "cotton fabric" as one of its six few-shot
-# example words. Revised 2026-12-12 after inspecting data/trustworthy/texture_vlm_embeddings.pt
-# .responses.json: 23/110 textures (21%) - including A1 Silk, Q5_PolyesterSatin, Q3_Tissue,
-# Q5_SmoothFabric, A4 Hemp, A5 Bath towel, A8 Exfoliating towel, none of which are cotton - were
-# labelled "cotton fabric" verbatim, suggesting the model anchors on that literal example word when
-# the close-up photo is ambiguous (macro shots lose the global sheen/drape/weave-scale cues that
-# normally disambiguate fabric types, so "ambiguous" is common here). Fix: (1) drop "cotton fabric"
-# from the few-shot list (replaced with "wool", a less likely default-of-last-resort) so the model
-# has no single catch-all word to anchor on; (2) add one sentence telling the model these are extreme
-# macro close-ups and to attend to fine cues (sheen, weave fineness, fiber type) rather than defaulting
-# to the most generic-looking fabric category. Still mixes Hassan-range categories with a Tier A'
-# category (silk) for the same open-vocabulary intent as before (§22.1). English, to match the CLIP
-# text encoder's primarily-English contrastive-training corpus (§22.1).
+# §22.1 original prompt (kept here for the record) asked for a single material NAME and used "cotton
+# fabric" as one of its six few-shot example words. A 2026-12-12 revision ("v2") dropped that one word
+# (replaced with "wool") and added a "attend to fine cues" sentence, hoping to fix a 23/110 (21%)
+# "cotton fabric" over-representation (A1 Silk, Q5_PolyesterSatin, Q3_Tissue, Q5_SmoothFabric, A4 Hemp,
+# A5 Bath towel, A8 Exfoliating towel - none of which are cotton). Inspecting v2's responses showed
+# this was cosmetic: 18/23 of those textures simply changed "cotton fabric" -> "cotton" (same
+# underlying bucket, shorter word), A1 Silk was STILL "cotton", and one previously-CORRECT answer
+# regressed (A2 Leather: "leather" -> "microfiber"). Root cause, confirmed by looking at the actual
+# r3_silk.jpg / Q5_Rubber.jpg images: these are extreme, flat-lit macro close-ups that lose the GLOBAL
+# cues (sheen quality, drape, elastic give, weave scale) that normally disambiguate materials - the
+# model is really matching *local texture statistics* (matte/glossy, fine-grained/coarse, fibrous/
+# smooth) and several materially-different things share those statistics at this zoom level (rubber
+# vs. painted metal - both can look smooth+glossy; sponge vs. sandpaper - both look granular; felt vs.
+# paper - both look flat+matte; silk vs. cotton - both look fine-fibrous). A single forced-choice
+# material NAME can't express "I'm not sure which of these two it is, but here's what I actually see,"
+# so word-swapping the prompt's examples/wording (v1->v2) hit a ceiling.
+#
+# v3 (this revision) reframes the task itself instead of re-wording it (§22 narrative updated to
+# match - "VLM as material-category classifier" -> "VLM as macro-texture attribute describer"; the
+# offline-only, cached-once-per-texture computation and embed_dim=64 real-time budget from §19 are
+# unaffected either way, since the VLM never runs inside the per-patch forward pass):
+#   1. CoT ("Observation" step): the model must first state what it actually SEES (gloss, fiber/weave
+#      visibility, grain size, pattern regularity, deformation/elasticity cues) before concluding
+#      anything - forces attention to pixel evidence instead of jumping straight to a label.
+#   2. Contrastive pairs: the four confusions actually observed in v1/v2 (rubber<->painted metal,
+#      sponge<->sandpaper, felt<->paper, silk<->cotton) are given explicitly as disambiguation
+#      hints for the Observation step.
+#   3. No material name at all ("Description" step): the model reports continuous surface ATTRIBUTES
+#      (surface type / gloss / regularity / apparent compliance) instead of committing to one of a
+#      fixed set of discrete material words. This sidesteps the forced-choice brittleness that v1/v2
+#      couldn't fix by wording alone - "matte, fibrous, irregular, soft-compressible" is still a
+#      materially-informative CLIP-embeddable sentence for silk OR cotton, without the model having to
+#      bet wrong on which one it is. Response format is parsed below (parse_structured_response) - only
+#      the "Description:" line is CLIP-encoded; "Observation:" is kept in the responses.json log only,
+#      for failure-analysis / reproducibility (not fed into the embedding).
 VLM_PROMPT = (
-    "You are a materials recognition assistant. Look at this close-up texture image and identify the "
-    "material shown. These are extreme macro close-ups, so attend to fine cues - sheen, weave "
-    "fineness, fiber type - rather than defaulting to the most generic-looking fabric category. "
-    "Respond with ONLY a short material name, 1 to 3 common English words (e.g., silk, leather, "
-    "sandpaper, rubber, wool, aluminum foil). Do not write a sentence, explanation, or punctuation - "
-    "output exactly one material name and nothing else."
+    "You are analyzing an extreme macro close-up photo of a textured surface, for the purpose of "
+    "describing haptic-relevant visual properties - not for naming the material.\n\n"
+    "Step 1 - Observe: note the surface's key visual cues (gloss level, fiber/weave visibility, "
+    "grain/particle size, pattern regularity, any visible compression or elastic deformation). "
+    "Surfaces that look superficially similar at this macro scale can differ in these cues - for "
+    "example: rubber (matte, elastic-looking, slight give) vs. painted metal or hard plastic (hard, "
+    "uniform gloss, no give); sponge (irregular open pores, soft-looking) vs. sandpaper (uniform hard "
+    "grit, rigid-looking); felt (fine matted fiber, fuzzy) vs. paper (flat, no fiber texture, crisp); "
+    "silk (fine smooth sheen, flowing) vs. cotton (matte, looser weave, no sheen).\n\n"
+    "Step 2 - Describe: based on your observation, describe the surface in ONE sentence using these "
+    "dimensions - surface type (fibrous / rigid-solid / granular-particulate / smooth-film), gloss "
+    "(matte / semi-gloss / glossy), regularity (regular repeating pattern / irregular pattern), "
+    "apparent compliance (looks rigid / looks soft-compressible / looks elastic). Do not guess or "
+    "name a material.\n\n"
+    "Output EXACTLY this format, two lines, nothing else:\n"
+    "Observation: <short phrase from Step 1>\n"
+    "Description: <one sentence from Step 2, no material name>"
 )
 
 # Tier dirs this project uses (see claude/whc2027_apt_relabeling_strategy.md §4/§11): Tier A ids are
@@ -201,10 +248,15 @@ def load_clip_text_encoder(model_name, device):
     return model, tokenizer
 
 
-def query_qwen2_vl(model, processor, image_path, device, n_queries, temperature, seed_base):
+def query_qwen2_vl(model, processor, image_path, device, n_queries, temperature, seed_base,
+                    max_new_tokens=16):
     """Query Qwen2-VL n_queries times on one image with VLM_PROMPT, mild sampling (§22.1 item 1), and
     a deterministic per-query seed (seed_base + query_index, so the n_queries responses differ from
-    each other but the whole run is reproducible)."""
+    each other but the whole run is reproducible).
+
+    max_new_tokens default (16) matches the original single-word-name prompt; the v3 two-line
+    "Observation: .../Description: ..." prompt needs more room (the caller passes a larger value,
+    see --max_new_tokens) or it gets truncated mid-sentence."""
     from PIL import Image
 
     image = Image.open(image_path).convert("RGB")
@@ -223,12 +275,38 @@ def query_qwen2_vl(model, processor, image_path, device, n_queries, temperature,
         torch.manual_seed(seed_base + q)
         with torch.no_grad():
             generated = model.generate(
-                **inputs, max_new_tokens=16, do_sample=True, temperature=temperature, top_p=0.9,
+                **inputs, max_new_tokens=max_new_tokens, do_sample=True, temperature=temperature,
+                top_p=0.9,
             )
         gen_only = generated[:, inputs["input_ids"].shape[1]:]
         resp = processor.batch_decode(gen_only, skip_special_tokens=True)[0].strip()
         responses.append(resp)
     return responses
+
+
+def parse_structured_response(raw):
+    """Parse a v3 'Observation: .../Description: ...' response (see VLM_PROMPT comment) into
+    (observation, description). The Description text - not the raw response - is what gets
+    CLIP-encoded (see main()); Observation is kept only in the .responses.json log for failure
+    analysis / reproducibility.
+
+    Soft fallback, not a hard failure: if the model doesn't follow the two-line format (truncation,
+    a stray preamble, etc.), description falls back to the whole raw response text, so a malformed
+    reply still yields a usable (if noisier) embedding instead of crashing the run. parsed_ok reports
+    which case happened, so a later audit can see how often the format was actually followed."""
+    observation = None
+    description = None
+    for line in raw.splitlines():
+        line = line.strip()
+        low = line.lower()
+        if low.startswith("observation:") and observation is None:
+            observation = line.split(":", 1)[1].strip()
+        elif low.startswith("description:") and description is None:
+            description = line.split(":", 1)[1].strip()
+    parsed_ok = description is not None
+    if not parsed_ok:
+        description = raw.strip()
+    return observation, description, parsed_ok
 
 
 def encode_clip_texts(clip_model, clip_tokenizer, texts, device):
@@ -277,6 +355,9 @@ def main():
                     help="512-dim text projection, matching §23.2's vlm_proj = Linear(512, 32)")
     ap.add_argument("--n_queries", type=int, default=3, help="§22.1/§23.1 item 2")
     ap.add_argument("--temperature", type=float, default=0.25, help="§22.1 item 1: mild sampling, ~0.2-0.3")
+    ap.add_argument("--max_new_tokens", type=int, default=100,
+                    help="v3 prompt asks for a 2-line Observation/Description response, not a single "
+                         "word - 16 (the v1/v2 default) truncates it; 100 is comfortably enough for both lines")
     ap.add_argument("--stability_threshold", type=float, default=0.6,
                     help="§22.1/§23.5: flag a texture below this mean pairwise cosine similarity")
     ap.add_argument("--out", default="output/vlm_embeddings/texture_vlm_embeddings.pt")
@@ -315,8 +396,16 @@ def main():
         responses = query_qwen2_vl(
             qwen_model, qwen_processor, image_path, device,
             n_queries=args.n_queries, temperature=args.temperature, seed_base=seed_base,
+            max_new_tokens=args.max_new_tokens,
         )
-        vecs = encode_clip_texts(clip_model, clip_tokenizer, responses, device)  # [n_queries, 512]
+        parsed = [parse_structured_response(r) for r in responses]  # [(obs, desc, parsed_ok), ...]
+        observations = [p[0] for p in parsed]
+        descriptions = [p[1] for p in parsed]
+        parsed_ok_flags = [p[2] for p in parsed]
+
+        # v3: CLIP-encode the Description text (continuous surface attributes), NOT the raw
+        # response and NOT a material name - see the VLM_PROMPT comment for why.
+        vecs = encode_clip_texts(clip_model, clip_tokenizer, descriptions, device)  # [n_queries, 512]
         avg_sim = pairwise_cosine_similarity([vecs[k] for k in range(vecs.size(0))])
         stable = avg_sim >= args.stability_threshold
         if not stable:
@@ -325,11 +414,14 @@ def main():
 
         cache[tid] = embedding
         responses_log[tid] = dict(
-            image_path=image_path, responses=responses, avg_cos_sim=avg_sim, stable=stable,
+            image_path=image_path, responses=responses, observations=observations,
+            descriptions=descriptions, parsed_ok=parsed_ok_flags, avg_cos_sim=avg_sim, stable=stable,
         )
         status = "OK" if stable else "WARN"
-        print(f"[VLM stability check] {status} - texture_id={tid}, avg_cos_sim={avg_sim:.3f}, "
-              f"responses={responses}", flush=True)
+        n_unparsed = sum(1 for ok in parsed_ok_flags if not ok)
+        unparsed_note = f", UNPARSED={n_unparsed}/{len(parsed_ok_flags)}" if n_unparsed else ""
+        print(f"[VLM stability check] {status} - texture_id={tid}, avg_cos_sim={avg_sim:.3f}"
+              f"{unparsed_note}, descriptions={descriptions}", flush=True)
 
         if (i + 1) % 10 == 0 or (i + 1) == len(texture_ids):
             print(f"[progress] {i + 1}/{len(texture_ids)} textures done", flush=True)

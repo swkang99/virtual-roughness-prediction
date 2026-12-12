@@ -19,14 +19,18 @@ Offline, run-once (per Tier/texture-set change) data-prep pipeline (§23.1):
      `<tier_dir>/Texture Image/<id>_<name>.<ext>` (the same folder src/data/dataframe.py's
      build_tier_dataframe() ignores in favour of Patches/ - this script is the one consumer that wants
      the whole, un-patched image).
-  2. Query Qwen2-VL --n_queries (default 3) times per texture with the current prompt (VLM_PROMPT
-     below - v3: a two-line "Observation: .../Description: ..." attribute-description prompt, see its
-     comment for the v1/v2/v3 history), using mild sampling (temperature ~0.2-0.3, §22.1 item 1) with
-     a texture_id-derived deterministic seed (one sub-seed per query, so results are reproducible
-     across runs/machines yet the --n_queries responses are not forced byte-identical). Each raw
-     response is parsed (parse_structured_response) into its Observation/Description parts.
+  2. Query Qwen2-VL --n_queries (default 1 as of v4 - was 3 in §22.1/v1-v3, see the "Separately:"
+     paragraph in the VLM_PROMPT comment for why) times per texture with the current prompt
+     (VLM_PROMPT below - v4: a two-line "Observation: .../Description: ..." attribute-description
+     prompt with a compliance-specific evidence checklist; see its comment for the full v1-v4
+     history), greedy decoding by default (--do_sample restores §22.1's original mild-sampling
+     behaviour), with a texture_id-derived deterministic seed (one sub-seed per query - a no-op under
+     greedy decoding, relevant again if --do_sample is used). Each raw response is parsed
+     (parse_structured_response) into its Observation/Description parts.
   3. Encode each response's Description text with a FROZEN CLIP text encoder (512-dim projection,
-     §22.1 item 3) and average the --n_queries embeddings into one per-texture vector (§23.1 item 3).
+     §22.1 item 3). With --n_queries 1 (default) this is just that one embedding; with --n_queries > 1
+     (requires --do_sample to produce genuinely different samples) the --n_queries embeddings are
+     averaged into one per-texture vector (§23.1 item 3).
   4. Stability check (§22.1 "안정성 안전장치" / §23.1 item 4 / §23.5): mean pairwise cosine similarity
      among the raw per-response embeddings; texture ids below --stability_threshold (default 0.6) are
      flagged and logged, in the same console-line spirit as test/cv/cv_experiment.py's
@@ -79,24 +83,44 @@ import torch
 # material NAME can't express "I'm not sure which of these two it is, but here's what I actually see,"
 # so word-swapping the prompt's examples/wording (v1->v2) hit a ceiling.
 #
-# v3 (this revision) reframes the task itself instead of re-wording it (§22 narrative updated to
-# match - "VLM as material-category classifier" -> "VLM as macro-texture attribute describer"; the
-# offline-only, cached-once-per-texture computation and embed_dim=64 real-time budget from §19 are
-# unaffected either way, since the VLM never runs inside the per-patch forward pass):
-#   1. CoT ("Observation" step): the model must first state what it actually SEES (gloss, fiber/weave
-#      visibility, grain size, pattern regularity, deformation/elasticity cues) before concluding
+# v3 reframed the task instead of re-wording it (§22 narrative updated to match - "VLM as
+# material-category classifier" -> "VLM as macro-texture attribute describer"; the offline-only,
+# cached-once-per-texture computation and embed_dim=64 real-time budget from §19 are unaffected
+# either way, since the VLM never runs inside the per-patch forward pass):
+#   1. CoT ("Observation" step): the model must first state what it actually SEES before concluding
 #      anything - forces attention to pixel evidence instead of jumping straight to a label.
-#   2. Contrastive pairs: the four confusions actually observed in v1/v2 (rubber<->painted metal,
-#      sponge<->sandpaper, felt<->paper, silk<->cotton) are given explicitly as disambiguation
-#      hints for the Observation step.
-#   3. No material name at all ("Description" step): the model reports continuous surface ATTRIBUTES
-#      (surface type / gloss / regularity / apparent compliance) instead of committing to one of a
-#      fixed set of discrete material words. This sidesteps the forced-choice brittleness that v1/v2
-#      couldn't fix by wording alone - "matte, fibrous, irregular, soft-compressible" is still a
-#      materially-informative CLIP-embeddable sentence for silk OR cotton, without the model having to
-#      bet wrong on which one it is. Response format is parsed below (parse_structured_response) - only
-#      the "Description:" line is CLIP-encoded; "Observation:" is kept in the responses.json log only,
-#      for failure-analysis / reproducibility (not fed into the embedding).
+#   2. Contrastive pairs: confusions observed in v1/v2 (rubber<->painted metal, sponge<->sandpaper,
+#      felt<->paper, silk<->cotton) given as disambiguation hints.
+#   3. No material name at all ("Description" step): continuous surface ATTRIBUTES (surface type /
+#      gloss / regularity / apparent compliance) instead of a discrete material word.
+#
+# Inspecting the full 110-texture v3 run surfaced two NEW problems that v4 (this revision) targets:
+#   A. 6 textures with completely different ground truth (12 Styrofoam, 13 Textured Cloth1,
+#      17/18 Smooth Paper2/3, 69 Hard Cover, 72 Sponge2) got the exact same generic sentence ("fine,
+#      matte, granular texture with no visible pattern or compliance") - a "give up and say something
+#      vague" failure mode that carries zero discriminative signal for those textures.
+#   B. More seriously: several genuinely soft/elastic textures were called "rigid" (A1 Silk, 103
+#      Rubber, 71 Sponge) - i.e. removing the material-name axis didn't remove the underlying
+#      confusion, it just resurfaced on the COMPLIANCE axis instead, using the same shaky evidence
+#      (matte+fine-grained macro appearance, which many soft materials also have). Compliance is
+#      arguably the single most haptically-relevant attribute for a roughness/texture study, so this
+#      is at least as damaging as the v1/v2 material-name errors it replaced.
+# v4 fixes: (A) an explicit instruction to never give a fully generic description and to always
+# include one concrete visual detail unique to the image; (B) a compliance-specific checklist asking
+# for CONCRETE visual evidence (rounded edges / wrinkles / uneven micro-shadows -> soft-compressible;
+# sharp edges / hard reflective highlights -> rigid) instead of inferring compliance from overall
+# matte/fine-grained appearance alone, with an explicit "ambiguous" escape hatch instead of defaulting
+# to "rigid" when the evidence is unclear.
+#
+# Separately: the v1/v2/v3 multi-query (--n_queries 3) + temperature-raise experiments (0.25 -> 0.8)
+# showed response diversity across queries stays near-zero regardless of prompt content or temperature
+# in that range (97-110/110 textures returned byte-identical responses even at temperature=0.8) - the
+# model's top-token probability for this templated task is apparently too close to 1 for that
+# temperature range to meaningfully flatten. Averaging 3 near-identical samples added 3x compute for
+# no real averaging benefit, so §22.1's "n_queries=3 + mild sampling" design is dropped as of v4:
+# --n_queries now defaults to 1, and decoding defaults to greedy (--do_sample not set) rather than
+# temperature sampling, since there is no longer a second sample to usefully differ from. Passing
+# --do_sample --n_queries 3 still works if this needs revisiting later.
 VLM_PROMPT = (
     "You are analyzing an extreme macro close-up photo of a textured surface, for the purpose of "
     "describing haptic-relevant visual properties - not for naming the material.\n\n"
@@ -107,13 +131,23 @@ VLM_PROMPT = (
     "uniform gloss, no give); sponge (irregular open pores, soft-looking) vs. sandpaper (uniform hard "
     "grit, rigid-looking); felt (fine matted fiber, fuzzy) vs. paper (flat, no fiber texture, crisp); "
     "silk (fine smooth sheen, flowing) vs. cotton (matte, looser weave, no sheen).\n\n"
+    "For apparent compliance specifically, look for CONCRETE visual evidence rather than guessing from "
+    "overall matte or fine-grained appearance alone - many soft materials (silk, rubber, sponge, felt) "
+    "also look matte or fine-grained at this zoom level. Rounded (not sharp) edges at pores/ridges, "
+    "visible wrinkles, creases, or sag, or uneven micro-shadows suggest soft-compressible or elastic. "
+    "Sharp crisp edges, hard reflective highlights, or a perfectly flat/glass-like sheen with zero "
+    "texture give suggest rigid. If you cannot find clear evidence either way, say the compliance "
+    "looks ambiguous rather than defaulting to rigid.\n\n"
+    "Always include at least one concrete visual detail specific to THIS image (an actual color, "
+    "pattern shape, or texture scale you see). Never give a fully generic description that would "
+    "apply equally well to many different, unrelated surfaces.\n\n"
     "Step 2 - Describe: based on your observation, describe the surface in ONE sentence using these "
     "dimensions - surface type (fibrous / rigid-solid / granular-particulate / smooth-film), gloss "
     "(matte / semi-gloss / glossy), regularity (regular repeating pattern / irregular pattern), "
-    "apparent compliance (looks rigid / looks soft-compressible / looks elastic). Do not guess or "
-    "name a material.\n\n"
+    "apparent compliance (rigid / soft-compressible / elastic / ambiguous). Do not guess or name a "
+    "material.\n\n"
     "Output EXACTLY this format, two lines, nothing else:\n"
-    "Observation: <short phrase from Step 1>\n"
+    "Observation: <short phrase from Step 1, including the one concrete image-specific detail>\n"
     "Description: <one sentence from Step 2, no material name>"
 )
 
@@ -249,12 +283,18 @@ def load_clip_text_encoder(model_name, device):
 
 
 def query_qwen2_vl(model, processor, image_path, device, n_queries, temperature, seed_base,
-                    max_new_tokens=16):
-    """Query Qwen2-VL n_queries times on one image with VLM_PROMPT, mild sampling (§22.1 item 1), and
-    a deterministic per-query seed (seed_base + query_index, so the n_queries responses differ from
-    each other but the whole run is reproducible).
+                    max_new_tokens=16, do_sample=False):
+    """Query Qwen2-VL n_queries times on one image with VLM_PROMPT, using a deterministic per-query
+    seed (seed_base + query_index, so results are reproducible across runs/machines).
 
-    max_new_tokens default (16) matches the original single-word-name prompt; the v3 two-line
+    v4: do_sample defaults to False (greedy decoding) - §22.1's original "mild sampling + average
+    n_queries samples" design is dropped (see the VLM_PROMPT comment's "Separately:" paragraph): v1/v2/
+    v3 all showed near-zero response diversity across queries even at temperature=0.8, so sampling
+    bought no real averaging benefit, only extra compute and an extra (reproducible, but still
+    unnecessary) source of variance. --n_queries defaults to 1 accordingly; passing --do_sample
+    restores the old sampling behaviour if this needs revisiting.
+
+    max_new_tokens default (16) matches the original single-word-name prompt; the current two-line
     "Observation: .../Description: ..." prompt needs more room (the caller passes a larger value,
     see --max_new_tokens) or it gets truncated mid-sentence."""
     from PIL import Image
@@ -272,12 +312,16 @@ def query_qwen2_vl(model, processor, image_path, device, n_queries, temperature,
 
     responses = []
     for q in range(n_queries):
-        torch.manual_seed(seed_base + q)
+        torch.manual_seed(seed_base + q)  # harmless no-op under greedy decoding; kept for when
+                                           # --do_sample is used instead, so behaviour stays reproducible
         with torch.no_grad():
-            generated = model.generate(
-                **inputs, max_new_tokens=max_new_tokens, do_sample=True, temperature=temperature,
-                top_p=0.9,
-            )
+            if do_sample:
+                generated = model.generate(
+                    **inputs, max_new_tokens=max_new_tokens, do_sample=True, temperature=temperature,
+                    top_p=0.9,
+                )
+            else:
+                generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         gen_only = generated[:, inputs["input_ids"].shape[1]:]
         resp = processor.batch_decode(gen_only, skip_special_tokens=True)[0].strip()
         responses.append(resp)
@@ -353,11 +397,20 @@ def main():
     ap.add_argument("--qwen_model", default="Qwen/Qwen2-VL-7B-Instruct", help="§22.1 confirmed model")
     ap.add_argument("--clip_model", default="openai/clip-vit-base-patch32",
                     help="512-dim text projection, matching §23.2's vlm_proj = Linear(512, 32)")
-    ap.add_argument("--n_queries", type=int, default=3, help="§22.1/§23.1 item 2")
-    ap.add_argument("--temperature", type=float, default=0.25, help="§22.1 item 1: mild sampling, ~0.2-0.3")
-    ap.add_argument("--max_new_tokens", type=int, default=100,
-                    help="v3 prompt asks for a 2-line Observation/Description response, not a single "
-                         "word - 16 (the v1/v2 default) truncates it; 100 is comfortably enough for both lines")
+    ap.add_argument("--n_queries", type=int, default=1,
+                    help="v4 default: 1 (was 3 in §22.1/v1-v3) - multi-query averaging dropped, see "
+                         "the VLM_PROMPT comment's 'Separately:' paragraph. Pass 3 + --do_sample to "
+                         "restore the old behaviour.")
+    ap.add_argument("--temperature", type=float, default=0.25,
+                    help="only used when --do_sample is passed; §22.1 item 1's original mild-sampling "
+                         "value (~0.2-0.3), kept as the default for that case")
+    ap.add_argument("--do_sample", action="store_true",
+                    help="v4 default: off (greedy decoding) - see VLM_PROMPT comment. Pass this flag "
+                         "to restore §22.1's original temperature-sampling behaviour.")
+    ap.add_argument("--max_new_tokens", type=int, default=130,
+                    help="the v3+ prompt asks for a 2-line Observation/Description response, not a "
+                         "single word - 16 (the v1/v2 default) truncates it; v4's longer, more "
+                         "detail-demanding prompt needs a bit more room than v3's 100")
     ap.add_argument("--stability_threshold", type=float, default=0.6,
                     help="§22.1/§23.5: flag a texture below this mean pairwise cosine similarity")
     ap.add_argument("--out", default="output/vlm_embeddings/texture_vlm_embeddings.pt")
@@ -396,7 +449,7 @@ def main():
         responses = query_qwen2_vl(
             qwen_model, qwen_processor, image_path, device,
             n_queries=args.n_queries, temperature=args.temperature, seed_base=seed_base,
-            max_new_tokens=args.max_new_tokens,
+            max_new_tokens=args.max_new_tokens, do_sample=args.do_sample,
         )
         parsed = [parse_structured_response(r) for r in responses]  # [(obs, desc, parsed_ok), ...]
         observations = [p[0] for p in parsed]

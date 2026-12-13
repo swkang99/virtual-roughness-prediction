@@ -1,133 +1,69 @@
 """
 Stage 3 holdout evaluation (see claude/whc2027_apt_relabeling_strategy.md, PPT 261109_Real-Time_Roughness_
-Prediction_in_VR.pptx slide 5): train ONE model ONCE on the full Tier B + Tier A' pool (98 textures, no
-internal CV/validation split), then evaluate it ONCE on the Tier A holdout (8 native APT textures, never
-seen in training). This produces the paper's headline "Tier 1" numbers (Texture MAE, CCC per model).
+Prediction_in_VR.pptx slide 5; design changed 2026-12-13, see claude/whc2027_vlm_conditioning_track.md
+"Tier A as model-selection validation set" decision).
 
-This is stage 3 of the three-stage protocol - stage 1 (test/cv/cv_experiment.py's lambda_sweep, see
-run/run_cv.sh) picks --lambda_ratio via a light 5-fold CV check on the proposed model only, and stage 2
-(run/run_cv.sh's tune_epochs, see test/pick/pick_epochs.py) picks each model's own best_epoch. Since
-2026-11-18 (strategy doc §12, supersedes §7's "same recipe for every model"), only the transformer
-(Ours) reuses stage 1/2's RECIPE + lambda here; every other model runs with its own original-paper
-recipe (cv_experiment.py's defaults: loss mse, no lds/aug/cosine) and --lambda_ratio 1 (uniform - Tier
-A' upweighting is Ours' own device, not part of any baseline's original method) - see run/run_holdout.sh.
-There is no validation split in this stage, so none of cv_experiment.py's --select / --patience
-early-stopping machinery applies: PyTorch models train for the full --epochs (per-model value from
-stage 2, or config.yaml's default if that model wasn't tuned; --cosine anneals the LR to ~0 by the end,
-Ours only) and the FINAL epoch's weights are used, not a "best" checkpoint.
+**Design change (2026-12-13)**: Tier A (8 native APT textures) is no longer a true held-out
+generalization test. The VLM-conditioning track (v1-v4) failed to close the Tier A domain gap (v4
+showed a severe regression - see whc2027_vlm_conditioning_track.md), and the team decided that, given
+realistic constraints, the paper's remaining viable path is a single FIXED split: train on the full
+Tier B + Tier A' pool (98 textures), and use Tier A directly as the validation set for model
+selection (early stopping via --select/--patience, same mechanism as test/cv/cv_experiment.py's
+train_torch(), reused here unchanged). This sacrifices the generalization claim - Tier A no longer
+measures held-out accuracy, only how well the architecture can be driven to fit these 8 target
+textures when the training loop is allowed to watch them - but it directly targets what the team
+has defined as the publishable goal: a plausible per-texture prediction plot for the 8 Tier A
+textures. This must be stated plainly wherever these results are reported.
 
-Usage (from repository root), typically via run/run_holdout.sh which loops over every model:
-    python -m test.holdout.holdout_eval --model transformer --loss l1 --cosine --lr 3e-4 --aug --lambda_ratio 16
+Because an 8-texture (512-patch) validation set is noisy (the VLM-track analysis found best_epoch
+swinging from 1 to 199 under a similar small-validation-set early-stopping regime), a single run of
+this script is not reliable on its own. Run it --repeat 0..9 (10 repeats, fixed split, seed = repeat
+unless --seed is given explicitly) for every model, then aggregate the 10 per-texture predictions per
+model with test/holdout/holdout_aggregate.py (mean +/- SD per texture, descriptive only - see that
+script's docstring for why formal significance testing is no longer principled under this design).
+
+Usage (from repository root), typically via run/run_holdout.sh which loops over every model x repeat:
+    python -m test.holdout.holdout_eval --model transformer --loss l1 --cosine --lr 3e-4 --aug \\
+        --lambda_ratio 27 --select val_tex_mae --patience 40 --pretrained_ckpt output/pretrain_dtd/backbone_dtd.pt \\
+        --repeat 0
 """
-import argparse, json, math, random, time
+import argparse, json, random, time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 import yaml
-from torch.utils.data import DataLoader, WeightedRandomSampler
-from tqdm import tqdm
 
 from src.data.dataframe import build_tier_a_dataframe
 from src.data.dataset import NormalizedSubset, dataset_to_numpy
 from src.data.factory import MODEL_DATASET_TYPE
-from src.data.samplers import TextureGroupedBatchSampler
 from src.data.vlm_conditioning import load_vlm_embedding_cache, VLMConditionWrapper
 from src.model.factory import create_model
 from src.model.pretrain_utils import load_pretrained_backbone
-from src.trainer import prepare_batch_by_model, forward_by_model, is_torch_model
+from src.trainer import is_torch_model
 from src.model.feature.feature_extractor import GLCM_SLICE
 from test.cv.cv_experiment import (
-    ColumnMinMax, TierWeighted, build_train_pool_dataframes, build_concat_base, base_features,
-    set_seed, predict, metrics, make_criterion, dihedral_aug, lds_weights,
-    aggregation_var_loss, check_pk_wiring, ranking_loss, check_ranking_wiring,
+    ColumnMinMax, build_train_pool_dataframes, build_concat_base, base_features,
+    set_seed, predict, metrics, train_torch,
 )
+# NOTE: --lds/--group_batch/--agg_alpha/--var_beta/--rank_gamma CLI flags below are still accepted and
+# validated (train_torch(), imported above, handles them internally exactly as it does for CV folds) -
+# their own helper functions (dihedral_aug, lds_weights, aggregation_var_loss, ranking_loss, etc.) are
+# no longer imported directly here since train_full() (this module's old, no-validation training loop)
+# was removed in favour of reusing train_torch() wholesale (see module docstring, 2026-12-13).
 
 # build_tier_a_dataframe() moved to src/data/dataframe.py (2026-11-25, strategy doc §18.1) so
 # test/cv/cv_experiment.py's --eval_tier_a (role 1: CV-fold-reuse Tier A evaluation) can share this
 # "load Tier A" logic with this module's own role-2 (single full-pool model) evaluation, instead of
 # duplicating it.
 
-
-def train_full(model, train_ds, args, device, weight_tr=None, train_tex=None):
-    """Train for the full --epochs with no validation split and no early stopping (see module docstring).
-    Returns the model with its FINAL-epoch weights (there is no "best" checkpoint to pick here)."""
-    crit = make_criterion(args.loss)
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    if args.cosine:
-        sched = torch.optim.lr_scheduler.LambdaLR(
-            opt, lambda e: (e + 1) / max(1, args.warmup) if e < args.warmup
-            else 0.5 * (1 + math.cos(math.pi * (e - args.warmup) / max(1, args.epochs - args.warmup))))
-    else:
-        sched = None
-
-    if weight_tr is None:
-        weight_tr = np.ones(len(train_ds), dtype=np.float32)
-    train_ds = TierWeighted(train_ds, weight_tr, train_tex)
-
-    if args.group_batch:
-        if train_tex is None:
-            raise ValueError('train_full(): --group_batch requires train_tex (per-sample texture ids)')
-        batch_sampler = TextureGroupedBatchSampler(train_tex, args.group_P, args.group_K)
-        loader = DataLoader(train_ds, batch_sampler=batch_sampler)
-    elif args.lds:
-        y_tr = train_ds._y if hasattr(train_ds, '_y') else np.array([train_ds[i][-2].item() for i in range(len(train_ds))])
-        w_lds = lds_weights(y_tr)
-        loader = DataLoader(train_ds, batch_size=args.batch_size,
-                            sampler=WeightedRandomSampler(torch.tensor(w_lds, dtype=torch.double), len(w_lds), replacement=True))
-    else:
-        loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
-
-    scaler = torch.amp.GradScaler('cuda', enabled=args.amp and device.type == 'cuda')
-    agg_var_on, rank_on = (args.agg_alpha > 0 or args.var_beta > 0), args.rank_gamma > 0
-    aux_on = agg_var_on or rank_on
-    history, sanity_checked = [], False
-    epoch_bar = tqdm(range(args.epochs), desc='train (full pool, no val split)', unit='epoch', disable=args.verbose)
-    for epoch in epoch_bar:
-        model.train(); t0 = time.time(); run_loss = run_agg = run_var = run_rank = 0.0
-        for batch in loader:
-            *core, w, tex = batch
-            inputs, y = prepare_batch_by_model(core, model, device)
-            w = w.to(device)
-            # See test/cv/cv_experiment.py's train_torch() for why len(inputs) may be 4 (VLM conditioning,
-            # §22/§23): the 4th element is a per-texture vector, not an image, so it bypasses dihedral_aug().
-            if args.aug and isinstance(inputs, tuple) and len(inputs) in (3, 4) and inputs[0].dim() == 4:
-                t, h, n = dihedral_aug(*inputs[:3])
-                inputs = (t, h, n, *inputs[3:])
-            opt.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, enabled=args.amp and device.type == 'cuda'):
-                pred = forward_by_model(model, inputs)
-            pred = pred.float().view_as(y)
-            loss = crit(pred, y, w)
-            if aux_on:
-                agg_l = var_l = rank_l = pred.sum() * 0.0
-                if agg_var_on:
-                    agg_l, var_l, n_groups = aggregation_var_loss(pred.view(-1), y.view(-1), tex,
-                                                                   args.agg_alpha, args.var_beta, args.var_margin)
-                if rank_on:
-                    rank_l, n_groups_r, n_pairs = ranking_loss(pred.view(-1), y.view(-1), tex,
-                                                               args.rank_gamma, args.rank_margin)
-                if not sanity_checked:
-                    if agg_var_on:
-                        check_pk_wiring(tex, args.group_P, args.group_K, n_groups)
-                    if rank_on:
-                        check_ranking_wiring(n_groups_r, n_pairs, args.group_P)
-                    sanity_checked = True
-                loss = loss + agg_l + var_l + rank_l
-                run_agg += agg_l.item() * len(y); run_var += var_l.item() * len(y); run_rank += rank_l.item() * len(y)
-            scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
-            run_loss += loss.item() * len(y)
-        if sched: sched.step()
-        history.append(dict(epoch=epoch, train_loss=run_loss / len(train_ds),
-                            train_agg_loss=run_agg / len(train_ds), train_var_loss=run_var / len(train_ds),
-                            train_rank_loss=run_rank / len(train_ds),
-                            sec=time.time() - t0))
-        if args.verbose:
-            print(f'  ep {epoch:3d} loss {history[-1]["train_loss"]:.4f}', flush=True)
-        epoch_bar.set_postfix(loss=f'{history[-1]["train_loss"]:.4f}')
-    epoch_bar.close()
-    return model, history
+# NOTE (2026-12-13 design change, see module docstring): training now goes through
+# test/cv/cv_experiment.py's train_torch() directly, with Tier A (ds_te) passed in as the
+# validation set - this is the same early-stopping machinery the CV protocol already uses
+# (--select/--patience), just pointed at Tier A instead of an internal CV fold. The old train_full()
+# (fixed-epoch, no validation, final-epoch weights) is removed - there is no longer a "no validation
+# split" mode in this script.
 
 
 def main():
@@ -167,7 +103,17 @@ def main():
                          "strategy doc §17); every baseline model uses 1 (uniform - Tier A' upweighting is "
                          "Ours' own device, not part of any baseline's original method). "
                          "run/run_holdout.sh passes the correct value per model automatically.")
-    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--select', choices=['val_rmse', 'val_tex_mae', 'val_ccc'], default='val_tex_mae',
+                    help="model-selection metric computed on Tier A (now the validation set - see module "
+                         "docstring's 2026-12-13 design change). Same semantics as cv_experiment.py's --select.")
+    ap.add_argument('--patience', type=int, default=40,
+                    help='early stopping patience against --select, computed on Tier A each epoch. '
+                         '0 = no early stopping (train to --epochs). Default 40 matches the locked C0 recipe.')
+    ap.add_argument('--repeat', type=int, default=0,
+                    help='repeat index (0..9 for the 10-repeat protocol - see module docstring). Included in '
+                         'the tag so repeats do not collide/skip each other, and used as --seed unless --seed '
+                         'is given explicitly.')
+    ap.add_argument('--seed', type=int, default=None, help='defaults to --repeat if not given')
     ap.add_argument('--tag', default=None)
     ap.add_argument('--out', default='output/results_holdout', help='output/ is git-ignored')
     ap.add_argument('--data_root', default=None, help='override data_tier_root, e.g. data/trustworthy')
@@ -195,6 +141,8 @@ def main():
         raise SystemExit('--pretrained_ckpt applies to the transformer only')
     if args.vlm_embeddings and args.model != 'transformer':
         raise SystemExit('--vlm_embeddings applies to the transformer only (see test/cv/cv_experiment.py)')
+    if args.seed is None:
+        args.seed = args.repeat
 
     conf = yaml.safe_load(open('config.yaml', encoding='utf-8'))
     conf['model'] = args.model
@@ -227,7 +175,9 @@ def main():
                        # flag that changes the actual training run must be part of the tag.
                        ('_vlm' if args.vlm_embeddings else '') +       # §23: ditto for VLM conditioning.
                        (f'_feat{args.feature_mode}' if args.feature_mode not in (None, 'legacy') else '') +
-                       f'_lr{args.lambda_ratio:g}')
+                       f'_lr{args.lambda_ratio:g}' +
+                       f'_{args.select}' + (f'_pat{args.patience}' if args.patience else '_nopat') +
+                       f'_rep{args.repeat:02d}')  # 2026-12-13: repeat index, see module docstring
     if args.print_tag:
         print(tag); return
     out = Path(args.out) / tag; out.mkdir(parents=True, exist_ok=True)
@@ -286,11 +236,22 @@ def main():
     if args.pretrained_ckpt:                                 # §19.1: DTD-pretrained backbone init
         load_pretrained_backbone(model, args.pretrained_ckpt, device=device)
     if is_torch_model(model):
-        model, hist = train_full(model, ds_tr, args, device, weight_tr=w_tr, train_tex=all_df.texture.values[keep])
+        # 2026-12-13 design change (see module docstring): Tier A (ds_te) is now passed in as the
+        # validation set for early stopping, via the same train_torch() cv_experiment.py already uses
+        # for CV folds - --select/--patience apply here exactly as they do there. best_epoch is the
+        # epoch whose Tier A score was best; model is loaded with that epoch's weights on return.
+        model, best_epoch, hist = train_torch(
+            model, ds_tr, ds_te, all_df_a.texture.values[keep_a], args, device, y_min, y_max,
+            weight_tr=w_tr, train_tex=all_df.texture.values[keep])
         pd.DataFrame(hist).to_csv(out / 'train_history.csv', index=False)
+        # Re-predict on Tier A with the restored best-epoch weights: this should reproduce (up to
+        # eval-mode/BN-stat nondeterminism) the val_* metrics train_torch() already logged for best_epoch
+        # in hist - a useful sanity check, and it's what pred.csv/meta.json's "test" block reports.
         p, g = predict(model, ds_te, device, args.batch_size, args.amp)
         ptr, gtr = predict(model, ds_tr, device, args.batch_size, args.amp)
-    else:                                                  # sklearn models (lr, svr)
+    else:                                                  # sklearn models (lr, svr) - no validation/early
+        # stopping concept (single closed-form/convex fit), so best_epoch stays -1 as before.
+        best_epoch = -1
         X, yy = dataset_to_numpy(ds_tr); model.fit(X, yy, sample_weight=w_tr)
         Xt, g = dataset_to_numpy(ds_te); p = np.asarray(model.predict(Xt)).ravel()
         ptr, gtr = np.asarray(model.predict(X)).ravel(), yy
@@ -304,11 +265,13 @@ def main():
     # means the (out / 'pred.csv').exists() skip check above will still work on a re-run even if the
     # checkpoint save fails for some new reason, instead of silently redoing the whole training run.
     pred_df = pd.DataFrame({'image_id': all_df_a.image_id.values[keep_a], 'texture': all_df_a.texture.values[keep_a],
-                            'tier': all_df_a.tier.values[keep_a], 'gt': g, 'pred': p})
+                            'tier': all_df_a.tier.values[keep_a], 'gt': g, 'pred': p,
+                            'repeat': args.repeat, 'model': args.model})  # repeat/model for holdout_aggregate.py
     pred_df.to_csv(out / 'pred.csv', index=False)
     lsfg = ([round(float(v), 4) for v in model.get_lsfg_weights().cpu()]
             if hasattr(model, 'get_lsfg_weights') else None)
-    meta = dict(minutes=(time.time() - t0) / 60, lsfg_weights=lsfg,
+    meta = dict(repeat=args.repeat, seed=args.seed, best_epoch=int(best_epoch),
+                minutes=(time.time() - t0) / 60, lsfg_weights=lsfg,
                 n_train_tex=int(all_df.texture.nunique()), n_test_tex=int(all_df_a.texture.nunique()),
                 test=metrics(p, g, all_df_a.texture.values[keep_a]),
                 train=metrics(ptr, gtr, all_df.texture.values[keep]))

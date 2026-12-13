@@ -1,4 +1,10 @@
 """
+SUPERSEDED (2026-12-13) by test/holdout/holdout_aggregate.py - see that module's docstring and
+test/holdout/holdout_eval.py's module docstring for why: Tier A is no longer a true held-out
+generalization test (it is now used directly as the validation set for model selection), so this
+script's single-run-per-model assumption and its formal Wilcoxon/Holm-Bonferroni significance tests no
+longer apply. Kept only for reference / in case the old true-holdout design is ever revisited.
+
 Aggregate test/holdout/holdout_eval.py runs into the paper's headline comparison table (PPT 261109
 slide 5): Model | Texture MAE | CCC | Runtime (ms), plus the significance tests (strategy doc §7):
     primary (uncorrected):   Ours vs Simple 1D-CNN              - Wilcoxon signed-rank, n=8

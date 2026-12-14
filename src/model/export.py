@@ -32,9 +32,19 @@ Usage (from repository root):
     # only specific architectures, explicit run_root/out/opset
     python -m src.model.export --models transformer,cnn_1d_wassem \
         --run_root output/results_holdout --out output/exports --opset 15
+
+Best-of-repeat selection (2026-12-14, for the Tier-A-as-validation / 10-repeat holdout design -
+strategy doc §18.1/§18.3, see test/holdout/holdout_eval.py --repeat): run folders are now often named
+"<tag>_repNN" for NN in 0..9 (ten repeats of the same recipe+fixed-split, differing only by seed).
+By default this script groups runs by their tag with the "_repNN" suffix stripped, and exports only
+the repeat with the lowest meta.json test.tex_mae per group - that single checkpoint is "the" model
+meant for deployment, not all 10 confirmatory-evaluation repeats. Pass --all_repeats to turn this off
+and export every repeat found (e.g. to inspect across-repeat variance). Old-style run_roots with one
+folder per architecture (no "_repNN" suffix) are unaffected either way - each is its own group of one.
 """
 import argparse
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -175,13 +185,60 @@ def export_run(run_dir: Path, out_root: Path, opset: int):
     return None
 
 
-def find_runs(run_root: Path):
+_REPEAT_SUFFIX_RE = re.compile(r'_rep\d+$')
+
+
+def _base_tag(dirname: str) -> str:
+    """Strip a trailing '_repNN' suffix (test/holdout/holdout_eval.py's 10-repeat naming) to get the
+    recipe/architecture identifier shared across repeats of the same run."""
+    return _REPEAT_SUFFIX_RE.sub('', dirname)
+
+
+def _read_tex_mae(run_dir: Path):
+    """meta.json's Tier A test.tex_mae (used to rank repeats), or None if unreadable/missing."""
+    meta_path = run_dir / 'meta.json'
+    if not meta_path.exists():
+        return None
+    try:
+        return json.loads(meta_path.read_text())['test']['tex_mae']
+    except (KeyError, json.JSONDecodeError):
+        return None
+
+
+def find_runs(run_root: Path, best_of_repeats: bool = True):
     """Every immediate subdirectory of run_root holding a model.pt or model.pkl (one per
-    holdout_eval.py tag - see that module's tag() string for what the folder name encodes)."""
+    holdout_eval.py tag - see that module's tag() string for what the folder name encodes).
+
+    When best_of_repeats is True (default - see module docstring), runs are grouped by their tag
+    with any trailing '_repNN' suffix stripped, and only the repeat with the lowest meta.json
+    test.tex_mae is kept per group. Pass False to export every repeat found instead."""
     if not run_root.is_dir():
         return []
-    return sorted(d for d in run_root.iterdir()
-                 if d.is_dir() and ((d / 'model.pt').exists() or (d / 'model.pkl').exists()))
+    all_runs = sorted(d for d in run_root.iterdir()
+                      if d.is_dir() and ((d / 'model.pt').exists() or (d / 'model.pkl').exists()))
+    if not best_of_repeats:
+        return all_runs
+
+    groups = {}
+    for d in all_runs:
+        groups.setdefault(_base_tag(d.name), []).append(d)
+
+    selected = []
+    for base_tag, members in groups.items():
+        if len(members) == 1:
+            selected.append(members[0])
+            continue
+        scored = [(d, _read_tex_mae(d)) for d in members]
+        missing = [d.name for d, mae in scored if mae is None]
+        if missing:
+            print(f"[경고] {base_tag}: meta.json에 test.tex_mae가 없는 repeat 발견({missing}) - "
+                 f"best-of-repeat 선택 불가, {len(members)}개 전부 export합니다.")
+            selected.extend(members)
+            continue
+        best_dir, best_mae = min(scored, key=lambda t: t[1])
+        print(f"[{base_tag}] {len(members)}개 repeat 중 선정: {best_dir.name} (test.tex_mae={best_mae:.3f})")
+        selected.append(best_dir)
+    return sorted(selected)
 
 
 def main():
@@ -194,12 +251,16 @@ def main():
     ap.add_argument('--models', default=None,
                     help="comma-separated architecture names to restrict to (e.g. "
                          "'transformer,cnn_1d_wassem'); default: every run found under --run_root")
+    ap.add_argument('--all_repeats', action='store_true',
+                    help="export every '_repNN' repeat found instead of only the lowest-"
+                         "test.tex_mae repeat per tag (default: best-of-repeat only, see module "
+                         "docstring)")
     args = ap.parse_args()
 
     run_root, out_root = Path(args.run_root), Path(args.out)
     wanted = set(args.models.split(',')) if args.models else None
 
-    runs = find_runs(run_root)
+    runs = find_runs(run_root, best_of_repeats=not args.all_repeats)
     if not runs:
         raise SystemExit(f'No model.pt/model.pkl found under {run_root} - has run/run_holdout.sh been '
                          f're-run since the checkpoint-saving code was added (strategy doc §18.1)?')

@@ -17,6 +17,18 @@
 #   lambda_sweep : transformer ONLY, RECIPE, 5-fold CV x 2 repeats (not 10), for each --lambda_ratio in
 #                LAMBDA_GRID (default "8 16 27" - see LAMBDA_GRID below); a light check of whether the
 #                analytically-derived ratio (16.0) sits in a flat region or a clear local optimum exists.
+#   lambda_tune : (2026-12-16) re-tuning of --lambda_ratio for the FINAL recipe (RECIPE + --aug + DTD-pretrained
+#                init), transformer ONLY, training textures only (Tier B + Tier A'; Tier A never loaded).
+#                Two steps, rule fixed before running (test/pick/pick_lambda_tune.py):
+#                  step 1: every lambda in LT_GRID (default "1 4 8 16 27 54"), 5-fold CV x LT_REPEATS1 (3)
+#                          -> keep the LT_TOP (2) lowest mean texture MAE  -> $OUT/lambda_top.txt
+#                  step 2: the kept lambdas, 5-fold CV x LT_REPEATS2 (10; the same run folders continue
+#                          from repeat 3) -> lowest mean texture MAE with the one-SE rule -> $OUT/lambda.txt
+#                LT_STEP=1 | 2 | all (default all) runs one step or both. LT_ONLY="8 16" (optional) restricts
+#                step 1 training to a subset of LT_GRID, to split the grid across machines (copy the run
+#                folders into one $OUT afterwards, then run LT_STEP=1 again there to compare/pick - finished
+#                folds are skipped).
+#                Use a fresh OUT, e.g. OUT=output/results/lambda_tune, so old runs are never mixed in.
 #   tune_epochs : EVERY model (except LR/SVR, which have no epoch concept), RECIPE + the chosen LAMBDA,
 #                5-fold CV x TUNE_REPEATS (default 2, NOT 10) - the one hyperparameter selected per model
 #                (see run/run_holdout.sh's module-level note for why only this one, not the rest of RECIPE).
@@ -94,8 +106,8 @@ COMMON="--data_root ${DATA_ROOT} --feature_cache_root ${FEAT_CACHE} --feature_mo
 stage=${1:-compare}
 stage=${stage#--}                                  # accept "--all" as well as "all"
 case "$stage" in
-  compare|baseline|ablation|all|mae_screen|final|lambda_sweep|tune_epochs|fairness|components|confirm) ;;
-  *) echo "Usage: bash run/run_cv.sh {compare|baseline|ablation|all|mae_screen|final|lambda_sweep|tune_epochs|fairness|components|confirm}"; exit 1 ;;
+  compare|baseline|ablation|all|mae_screen|final|lambda_sweep|lambda_tune|tune_epochs|fairness|components|confirm) ;;
+  *) echo "Usage: bash run/run_cv.sh {compare|baseline|ablation|all|mae_screen|final|lambda_sweep|lambda_tune|tune_epochs|fairness|components|confirm}"; exit 1 ;;
 esac
 mkdir -p "$LOGS" "$OUT"
 
@@ -191,6 +203,55 @@ if [[ $stage == lambda_sweep ]]; then
   # reading COMPARE_cv_lambda_sweep.md first.
   python -m test.pick.pick_lambda "$OUT/compare_cv_lambda_sweep/per_repeat.csv" --pairs $PAIRS --out "$OUT" \
     | tee "$OUT/LAMBDA_SELECTED.md"
+fi
+
+if [[ $stage == lambda_tune ]]; then
+  # See the header note. Tier A is never loaded here (no --eval_tier_a): selection uses training-texture CV only.
+  LT_GRID=${LT_GRID:-"1 4 8 16 27 54"}
+  LT_REPEATS1=${LT_REPEATS1:-3}
+  LT_REPEATS2=${LT_REPEATS2:-10}
+  LT_TOP=${LT_TOP:-2}
+  LT_STEP=${LT_STEP:-all}
+  LT_ONLY=${LT_ONLY:-$LT_GRID}
+  PRETRAINED=${PRETRAINED:-output/pretrain_dtd/backbone_dtd.pt}
+  [[ -f "$PRETRAINED" ]] || { echo "PRETRAINED not found: $PRETRAINED"; exit 1; }
+  LT="--model transformer $COMMON --protocol cv --k 5 $RECIPE --aug --pretrained_ckpt $PRETRAINED"
+  lt_tag() { tag --model transformer --protocol cv --k 5 $RECIPE --aug --pretrained_ckpt "$PRETRAINED" --lambda_ratio "$1"; }
+
+  if [[ $LT_STEP == 1 || $LT_STEP == all ]]; then
+    for lam in $LT_ONLY; do
+      echo "=== [lambda_tune step 1] lambda_ratio=$lam, repeats=$LT_REPEATS1 ==="
+      run $LT --repeats "$LT_REPEATS1" --lambda_ratio "$lam" 2>&1 | tee -a "$LOGS/lambda_tune_${lam}.log"
+    done
+    RUNS=""; PAIRS=""; MISSING=""
+    for lam in $LT_GRID; do
+      t=$(lt_tag "$lam")
+      if [[ $(ls "$OUT/$t"/rep*_pred.csv 2>/dev/null | wc -l) -lt $((5 * LT_REPEATS1)) ]]; then MISSING+="$lam "; continue; fi
+      RUNS+="$t "; PAIRS+="$lam:transformer:$t "
+    done
+    if [[ -n "$MISSING" ]]; then
+      echo "step 1 not complete yet for lambda: $MISSING- train/copy them into $OUT, then rerun LT_STEP=1."; exit 0
+    fi
+    compare --protocol cv --name compare_cv_lambda_tune_step1 --runs $RUNS --expect_repeats "$LT_REPEATS1" \
+      | tee "$OUT/COMPARE_cv_lambda_tune_step1.md"
+    python -m test.pick.pick_lambda_tune "$OUT/compare_cv_lambda_tune_step1/per_repeat.csv" --mode top \
+      --n_top "$LT_TOP" --pairs $PAIRS --out "$OUT" | tee "$OUT/LAMBDA_TUNE_STEP1.md"
+  fi
+
+  if [[ $LT_STEP == 2 || $LT_STEP == all ]]; then
+    [[ -f "$OUT/lambda_top.txt" ]] || { echo "run LT_STEP=1 first ($OUT/lambda_top.txt missing)"; exit 1; }
+    TOP=$(cat "$OUT/lambda_top.txt")
+    RUNS=""; PAIRS=""
+    for lam in $TOP; do
+      echo "=== [lambda_tune step 2] lambda_ratio=$lam, repeats=$LT_REPEATS2 ==="
+      run $LT --repeats "$LT_REPEATS2" --lambda_ratio "$lam" 2>&1 | tee -a "$LOGS/lambda_tune_${lam}.log"
+      t=$(lt_tag "$lam"); RUNS+="$t "; PAIRS+="$lam:transformer:$t "
+    done
+    compare --protocol cv --name compare_cv_lambda_tune_step2 --runs $RUNS --expect_repeats "$LT_REPEATS2" \
+      | tee "$OUT/COMPARE_cv_lambda_tune_step2.md"
+    python -m test.pick.pick_lambda_tune "$OUT/compare_cv_lambda_tune_step2/per_repeat.csv" --mode final \
+      --pairs $PAIRS --out "$OUT" | tee "$OUT/LAMBDA_TUNE_SELECTED.md"
+  fi
 fi
 
 if [[ $stage == tune_epochs ]]; then

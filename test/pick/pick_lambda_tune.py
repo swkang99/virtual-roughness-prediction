@@ -1,23 +1,21 @@
 """
 Lambda re-tuning for the final recipe (run/run_cv.sh stage 'lambda_tune', 2026-12-16).
 
-Unlike test/pick/pick_lambda.py (the original {8,16,27} x 2-repeat sweep, kept for reproducibility),
-this script implements the two-step protocol fixed BEFORE any run (see claude/06_whc2027_paper_outline.md):
+Unlike test/pick/pick_lambda.py (the original {8,16,27} x 2-repeat sweep, kept for reproducibility), this
+implements the protocol fixed BEFORE any run (see claude/06_whc2027_paper_outline.md): every lambda in the
+grid is trained with the SAME 5-fold CV x 10 repeats on the training textures only (Tier B + Tier A'; Tier A
+is never loaded), and all are compared at once.
 
-  step 1 (--mode top):   every lambda in the grid, 5-fold CV x 3 repeats on the training textures only
-                         (Tier B + Tier A'; Tier A is never loaded). Keep the N (default 2) lambdas with the
-                         lowest mean texture MAE -> <out>/lambda_top.txt (space-separated).
-  step 2 (--mode final): the kept lambdas, 5-fold CV x 10 repeats. Pick the lambda with the lowest mean
-                         texture MAE, EXCEPT that a smaller lambda whose mean lies within one standard error
-                         (SE = SD / sqrt(n_repeats)) of the best mean is preferred (one-standard-error rule:
-                         when the difference is within noise, take the less extreme weighting).
-                         -> <out>/lambda.txt (one value) + markdown table on stdout.
+  --mode final (used by run_cv.sh): pick the lambda with the lowest mean texture MAE, EXCEPT that a smaller
+               lambda whose mean lies within one standard error (SE = SD / sqrt(n_repeats)) of the best mean
+               is preferred (one-standard-error rule: when the difference is within noise, take the less
+               extreme weighting). -> <out>/lambda.txt + markdown table on stdout.
+  --mode top   (optional, not used by run_cv.sh): list the N best lambdas -> <out>/lambda_top.txt.
 
-    python -m test.pick.pick_lambda_tune <per_repeat.csv> --mode top   --pairs 1:transformer:tag1 ... --out <dir>
-    python -m test.pick.pick_lambda_tune <per_repeat.csv> --mode final --pairs 8:transformer:tag8 ... --out <dir>
+    python -m test.pick.pick_lambda_tune <per_repeat.csv> --mode final --pairs 1:transformer:tag1 ... --out <dir>
 
-<per_repeat.csv> is the file test.cv.cv_compare writes for the compared run folders. Only repeats shared
-by all listed runs are used (cv_compare already restricts to common repeats).
+<per_repeat.csv> is the file test.cv.cv_compare writes for the compared run folders (restricted to the
+repeats shared by all of them).
 """
 import argparse
 import math
@@ -68,7 +66,7 @@ def main():
 
     if a.mode == 'top':
         top = res.head(a.n_top).lam_str.tolist()
-        md = ['## Lambda tuning - step 1 (5-fold CV x 3 repeats, training textures only)', '']
+        md = ['## Lambda tuning - top candidates', '']
         md += table(res, {l: ' **<- to step 2**' for l in top})
         md += ['', f'Kept for step 2: **{" ".join(top)}** (written to {out / "lambda_top.txt"}).']
         print('\n'.join(md))
@@ -78,7 +76,7 @@ def main():
     best = res.iloc[0]
     within = res[(res['mean'] <= best['mean'] + best.se)]          # within one SE of the best mean
     chosen = within.sort_values('lam').iloc[0]                      # smallest lambda among them
-    md = ['## Lambda tuning - step 2 (5-fold CV x 10 repeats, training textures only)', '']
+    md = ['## Lambda tuning (same 5-fold CV x repeats for every lambda, training textures only)', '']
     md += table(res, {chosen.lam_str: ' **<- selected**'})
     md += ['', f'Lowest mean: lambda={best.lam_str} ({best["mean"]:.3f}, SE {best.se:.3f}). '
                f'One-SE rule -> smallest lambda with mean <= {best["mean"] + best.se:.3f}.',
